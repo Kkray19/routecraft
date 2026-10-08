@@ -18,6 +18,7 @@ export type World = {
   storeWrites: string[]
   closed: number
   failBeforeStream: Set<string>
+  throwBeforeStream: Set<string>
   failAfterChunk: Set<string>
   denySessionModel: boolean
   denyToast: boolean
@@ -46,6 +47,7 @@ export function world(over: Partial<World> = {}): World {
     storeWrites: [],
     closed: 0,
     failBeforeStream: new Set(),
+    throwBeforeStream: new Set(),
     failAfterChunk: new Set(),
     denySessionModel: false,
     denyToast: false,
@@ -60,6 +62,7 @@ export function world(over: Partial<World> = {}): World {
 
 export function stub(on: any, w: World) {
   const clock = mock.clock(on, { now: 1_000_000 })
+  mock.env(on, {})
   on('store.get', ($: any, e: any) => ({ value: w.store.get(e.key) }))
   on('store.set', ($: any, e: any) => {
     w.store.set(e.key, e.value)
@@ -123,7 +126,12 @@ export function stub(on: any, w: World) {
   on('turn.step', async function* ($: any, e: any) {
     w.sent.push({ model: e.model, agentId: e.agentId, turnId: e.turnId })
     try {
-      if (w.failBeforeStream.has(e.model)) throw new Error('model not found')
+      if (w.throwBeforeStream.has(e.model)) throw new Error('model not found')
+      if (w.failBeforeStream.has(e.model)) {
+        // What the engine resolves for an unknown model: no content and no usage. (Live, it also
+        // streams envelope chunks, which a test stub may not fabricate; the smoke test covers those.)
+        return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage: null }
+      }
       yield { kind: 'text', index: 0, text: 'ok' }
       if (w.failAfterChunk.has(e.model)) throw new Error('stream broke')
       yield { kind: 'text', index: 0, text: ' done' }

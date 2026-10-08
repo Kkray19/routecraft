@@ -4,6 +4,8 @@
 export const COMMANDS = [
   { name: 'clear', description: 'Clear conversation history', source: 'builtin' },
   { name: 'model', description: 'Set the AI model', source: 'builtin' },
+  { name: 'debug', description: 'Enable debug logging for this session and help diagnose issues', source: 'builtin' },
+  { name: 'verify', description: 'Verify that a code change actually does what it is supposed to', source: 'builtin' },
   { name: 'code-review', description: 'Review the current diff for correctness bugs', source: 'builtin' },
   { name: 'security-review', description: 'Complete a security review of the pending changes', source: 'builtin' },
   { name: 'plugin-authoring', description: 'Make a mod: a live pane, band, status line, toast or hook inside Claude Code', source: 'builtin' },

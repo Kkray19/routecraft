@@ -75,3 +75,22 @@ export function sanitizeConfig(raw: unknown): RouterConfig {
   if (typeof r.capAllAgents === 'boolean') c.capAllAgents = r.capAllAgents
   return c
 }
+
+/** True when `model` is already a full id rather than a family alias. */
+export function isFullId(model: string): boolean {
+  return /^claude-/.test(model) || /\d/.test(model)
+}
+
+/**
+ * The id for a family alias by the session model's own naming
+ * (`claude-opus-5-5` -> `claude-haiku-5-5`), a context-window suffix dropped.
+ * A guess: callers label it unverified until a response confirms it.
+ */
+export function deriveId(alias: string, sessionModel: string): string | undefined {
+  const fam = familyOf(alias)
+  if (!fam || isFullId(alias) === true) return undefined
+  const m = /^(.*?)(haiku|sonnet|opus|fable)(.*)$/i.exec(sessionModel)
+  if (!m) return undefined
+  if (m[2]!.toLowerCase() === fam) return sessionModel
+  return `${m[1]}${fam}${(m[3] ?? '').replace(/\[[^\]]*\]$/, '')}`
+}

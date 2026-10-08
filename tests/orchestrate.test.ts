@@ -27,6 +27,10 @@ describe('plans', () => {
     expect(deep.helpers.filter(h => h.parallel).length).toBe(2)
     expect(planRun('deep', 'find the root cause', 1).helpers.length).toBe(1)
     expect(planRun('engineering', 'review this diff', 2).helpers.map(h => h.role)).toEqual(['reviewer'])
+    // Live regression: "the add function" is a name, not a request to change code.
+    expect(planRun('deep', 'Investigate why the add function could intermittently return wrong results, read-only', 2).helpers.map(h => h.role)).toEqual(['scout', 'scout'])
+    expect(planRun('deep', 'Find the root cause of the intermittent deadlock and fix it', 2).helpers.map(h => h.role)).toEqual(['scout', 'scout', 'builder', 'reviewer'])
+    expect(planRun('engineering', 'Implement pagination for the users endpoint', 2).helpers.map(h => h.role)).toEqual(['builder', 'verifier'])
   })
 
   test('helper models follow the work unit, not the parent', () => {

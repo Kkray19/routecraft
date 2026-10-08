@@ -28,7 +28,7 @@ const ROUTINE: Rule[] = [
 ]
 
 const LOOKUP: Rule[] = [
-  ['lookup', /\b(?:where is|where's|where are|which files?|what files?|find (?:the )?(?:definition|file|usages?|callers?)|look up|show me|list (?:all )?(?:the )?(?:files|functions|endpoints|routes)|what does \S+ (?:return|do|mean)|what version)\b/i],
+  ['lookup', /\b(?:where is|where's|where are|which files?|what files?|find (?:the )?(?:definition|file|usages?|callers?)|look up|show me|list (?:all )?(?:the )?(?:[\w.-]+ )?(?:files|functions|endpoints|routes|exports)|what does \S+ (?:return|do|mean)|what version)\b/i],
 ]
 
 const ENGINEERING: Rule[] = [

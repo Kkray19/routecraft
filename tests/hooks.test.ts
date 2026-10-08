@@ -14,7 +14,7 @@ describe('model routing reaches the outgoing request', () => {
     await $.turn.start({ text: 'x', turnId: 't1' })
     const first = await step($, 't1', 0)
     const second = await step($, 't1', 1)
-    expect(w.sent.map(s => s.model)).toEqual(['haiku', 'haiku'])
+    expect(w.sent.map(s => s.model)).toEqual(['claude-haiku-5-5', 'claude-haiku-5-5'])
     expect(first.chunks.map((c: any) => c.text)).toEqual(['ok', ' done'])
     expect(second.result.usage.model).toBe('claude-haiku-5-5')
     const a = await state($, 'active')
@@ -32,7 +32,7 @@ describe('model routing reaches the outgoing request', () => {
     await step($, 't1', 0)
     await step($, 't1', 1, 'claude-haiku-5-5', 'agent-9')
     expect(w.sent).toEqual([
-      { model: 'opus', agentId: undefined, turnId: 't1' },
+      { model: 'claude-opus-5-5', agentId: undefined, turnId: 't1' },
       { model: 'claude-haiku-5-5', agentId: 'agent-9', turnId: 't1' },
     ])
   })
@@ -52,13 +52,14 @@ describe('model routing reaches the outgoing request', () => {
   })
 
   it('6/14. a routed model that fails before streaming falls back once; after streaming it never replays', async ($, on) => {
-    const w = world({ failBeforeStream: new Set(['haiku']) })
+    const w = world({ failBeforeStream: new Set(['claude-haiku-5-5']) })
     stub(on, w)
     await boot($)
     await submit($, 'Sort these imports alphabetically')
     await $.turn.start({ text: 'x', turnId: 't1' })
     const out = await step($, 't1', 0)
-    expect(w.sent.map(s => s.model)).toEqual(['haiku', 'claude-sonnet-5-5'])
+    expect(w.sent.map(s => s.model)).toEqual(['claude-haiku-5-5', 'claude-sonnet-5-5'])
+    expect(out.chunks.map((c: any) => c.text)).toEqual(['ok', ' done'])
     expect(out.result.usage.model).toBe('claude-sonnet-5-5')
     expect((await state($, 'active')).status).toBe('fallback')
     expect((await state($, 'models')).find((m: any) => m.alias === 'haiku').failedInSession).toBe(true)
@@ -82,7 +83,7 @@ describe('model routing reaches the outgoing request', () => {
   })
 
   it('14b. a bookkeeping failure after the request does not call the model twice', async ($, on) => {
-    const w = world({ failBeforeStream: new Set(['haiku']), denyToast: true })
+    const w = world({ throwBeforeStream: new Set(['claude-haiku-5-5']), denyToast: true })
     stub(on, w)
     await boot($)
     await submit($, 'Sort these imports alphabetically')
@@ -90,6 +91,43 @@ describe('model routing reaches the outgoing request', () => {
     const out = await step($, 't1', 0)
     expect(out.result.answer).toBe('ok done')
     expect(w.sent.length).toBe(2)
+  })
+})
+
+describe('model id resolution', () => {
+  it('aliases are sent as full ids; an id seen answering is remembered for later sessions', async ($, on) => {
+    const w = world()
+    stub(on, w)
+    await boot($)
+    await turn($, 'Sort these imports alphabetically', 't1')
+    expect(w.sent[0]?.model).toBe('claude-haiku-5-5')
+    expect(w.store.get('resolved')).toEqual({ haiku: 'claude-haiku-5-5' })
+    w.store.set('resolved', { haiku: 'claude-haiku-9-0' })
+    await turn($, 'Convert this list to JSON: a, b', 't2')
+    expect(w.sent[1]?.model).toBe('claude-haiku-9-0')
+    expect((await state($, 'recent'))[0].requested).toBe('haiku')
+  })
+
+  it('helpers get a confirmed full id, and subagent answers never teach the resolver', async ($, on) => {
+    const w = world()
+    w.store.set('resolved', { haiku: 'claude-haiku-5-5' })
+    stub(on, w)
+    await boot($)
+    await turn($, 'Implement pagination for the users endpoint', 't1')
+    await $.agent.spawn(spawnInput({ prompt: 'OBJECTIVE: list the files that export handlers' }) as any)
+    expect(w.spawns[0]?.model).toBe('claude-haiku-5-5')
+    await step($, 't1', 1, 'claude-haiku-4-5-20251001', 'agent-1')
+    expect((w.store.get('resolved') as any).haiku).toBe('claude-haiku-5-5')
+  })
+
+  it('a failed observed id is forgotten so the next session derives again', async ($, on) => {
+    const w = world({ failBeforeStream: new Set(['claude-haiku-9-0']) })
+    w.store.set('resolved', { haiku: 'claude-haiku-9-0' })
+    stub(on, w)
+    await boot($)
+    await turn($, 'Sort these imports alphabetically', 't1')
+    expect(w.sent.map(s => s.model)).toEqual(['claude-haiku-9-0', 'claude-sonnet-5-5'])
+    expect(w.store.get('resolved')).toEqual({ sonnet: 'claude-sonnet-5-5' })
   })
 })
 
@@ -101,7 +139,7 @@ describe('precedence and continuity', () => {
     await turn($, 'Find the root cause of the intermittent deadlock in the scheduler', 't1')
     await turn($, 'continue', 't2')
     await turn($, 'Sort these imports alphabetically', 't3')
-    expect(w.sent.map(s => s.model)).toEqual(['opus', 'opus', 'haiku'])
+    expect(w.sent.map(s => s.model)).toEqual(['claude-opus-5-5', 'claude-opus-5-5', 'claude-haiku-5-5'])
     const recent = await state($, 'recent')
     expect(recent.map((r: any) => r.category)).toEqual(['routine', 'continuation', 'deep'])
   })
@@ -117,7 +155,7 @@ describe('precedence and continuity', () => {
     expect((await state($, 'active')).reasons).toContain('USER_MODEL_LOCK')
     expect(await run($, 'model auto')).toMatch(/Released/)
     await turn($, 'Sort these other imports', 't2', 1, 'claude-opus-5-5')
-    expect(w.sent.map(s => s.model)).toEqual(['claude-opus-5-5', 'haiku'])
+    expect(w.sent.map(s => s.model)).toEqual(['claude-opus-5-5', 'claude-haiku-5-5'])
   })
 
   it('5b. a RouteCraft lock beats economy policy; blocked models are refused', async ($, on) => {
@@ -128,7 +166,7 @@ describe('precedence and continuity', () => {
     await run($, 'mode economy')
     expect(await run($, 'model haiku')).toMatch(/Locked/)
     await turn($, 'Threat model the new OAuth flow', 't1')
-    expect(w.sent[0]?.model).toBe('haiku')
+    expect(w.sent[0]?.model).toBe('claude-haiku-5-5')
     expect((await state($, 'recent'))[0].reasons).toContain('ROUTE_LOCK')
   })
 })
@@ -159,6 +197,7 @@ describe('off and explain', () => {
     const text = await run($, 'explain Find the root cause of the flaky auth test and add tests')
     expect(text).toMatch(/dry run/)
     expect(text).toMatch(/Model: opus/)
+    expect(text).toMatch(/Would send claude-opus-5-5 \(derived from claude-sonnet-5-5 \(unverified\)\)/)
     expect(text).toMatch(/routecraft:scout/)
     expect(w.modelCalls).toBe(0)
     expect(w.spawns.length).toBe(0)
@@ -176,7 +215,7 @@ describe('off and explain', () => {
     expect(w.modelCalls).toBe(0)
     const text = await run($, 'refresh --probe')
     expect(w.modelCalls).toBe(3)
-    expect(text).toMatch(/light → haiku: ok/)
+    expect(text).toMatch(/light → haiku \(claude-haiku-5-5\): ok/)
     expect((await state($, 'models')).every((m: any) => m.probe === 'ok')).toBe(true)
   })
 })
@@ -233,7 +272,8 @@ describe('helpers', () => {
     const a = await $.agent.spawn(spawnInput({ prompt: 'OBJECTIVE: list the files that import the scheduler' }) as any)
     const b = await $.agent.spawn(spawnInput({ prompt: 'OBJECTIVE: find where the deadlock root cause could be' }) as any)
     expect(a.agentId).toBe('agent-1')
-    expect(w.spawns.map(s => s.model)).toEqual(['haiku', 'sonnet'])
+    // Haiku has no confirmed id yet (alias passed through); sonnet is the session's own model (full id).
+    expect(w.spawns.map(s => s.model)).toEqual(['haiku', 'claude-sonnet-5-5'])
     expect(w.spawns[0]?.prompt).toMatch(/ROUTECRAFT_RESULT/)
     const third = await $.agent.spawn(spawnInput({ prompt: 'OBJECTIVE: more' }) as any)
     expect(third.deny).toMatch(/limit 2/)
@@ -312,7 +352,7 @@ describe('state, usage and resilience', () => {
     expect(await state($, 'active')).toBe(null)
     expect(await state($, 'recent')).toEqual([])
     await turn($, 'continue', 't2')
-    expect(w.sent.map(s => s.model)).toEqual(['opus', 'claude-sonnet-5-5'])
+    expect(w.sent.map(s => s.model)).toEqual(['claude-opus-5-5', 'claude-sonnet-5-5'])
   })
 
   it('peer and notification prompts do not reclassify the task', async ($, on) => {

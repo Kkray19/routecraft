@@ -18,8 +18,13 @@ describe('registry', () => {
 })
 
 describe('matching', () => {
-  test('debugging maps to the installed debug skill', () => {
+  test('debugging maps to the installed debug skill, not the built-in session-logging /debug', () => {
     expect(names('Debug the crash in the upload handler')).toEqual(['engineering:debug'])
+  })
+
+  test('a built-in is used only where it fits the intent', () => {
+    expect(names('Verify the fix works end to end')).toEqual(['verify'])
+    expect(names('Review this PR for correctness')).toEqual(['engineering:code-review'])
   })
 
   test('a generic code change triggers no security, architecture or governance skills', () => {

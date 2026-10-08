@@ -26,6 +26,9 @@ export type RoutecraftModelStatus = {
   observedId?: string
   /** A routed request on this alias failed before streaming this session. */
   failedInSession?: boolean
+  /** The full id turn.step sends for this alias (the engine does not resolve aliases there). */
+  resolvedId?: string
+  resolvedBy?: string
 }
 
 export type RoutecraftStepUsage = {
@@ -49,8 +52,11 @@ export type RoutecraftActive = {
   /** The task category the route belongs to (a continuation keeps it). */
   taskCategory: RoutecraftCategory
   role: RoutecraftRole | null
-  /** Alias or id to send; null = leave the engine's model untouched. */
+  /** Alias or id chosen; null = leave the engine's model untouched. */
   model: string | null
+  /** The full id actually sent for `model`, and how it was resolved. */
+  sendModel?: string
+  resolvedBy?: string
   action: RoutecraftAction
   status: RoutecraftRouteStatus
   confidence: number

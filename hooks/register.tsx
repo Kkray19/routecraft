@@ -2,7 +2,7 @@
 // orchestration rules to the engine's events, state and interface.
 
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, TurnStepChunk } from 'claude-code'
 
 import type {
   RoutecraftActive,
@@ -14,7 +14,7 @@ import type {
   RoutecraftUsageView,
 } from '../types'
 import type { RouterConfig } from './config'
-import { MODES, familyOf, sanitizeConfig } from './config'
+import { MODES, deriveId, familyOf, isFullId, sanitizeConfig } from './config'
 import { HELP, explainText, helpersLines, historyText, lockLabel, routeLabel, skillsText, statusText, usageLines } from './format'
 import { HELPERS, HELPER_ROLES, admit, helperModelRole, helperRoleOf, helperStatus, orchestrationContext, planRun, pruneHelpers } from './orchestrate'
 import type { ModelPolicy, PrevRoute } from './policy'
@@ -116,6 +116,12 @@ async function refreshRegistry($: $, probe: boolean): Promise<string[]> {
     notes.push(`skill scan failed: ${String(err).slice(0, 120)}`)
   }
   let statuses = modelStatuses(cfg, policy, await read($, modelsA))
+  const withIds: RoutecraftModelStatus[] = []
+  for (const st of statuses) {
+    const r = await resolveId($, st.alias).catch(() => null)
+    withIds.push(r ? { ...st, resolvedId: r.id, resolvedBy: r.by } : st)
+  }
+  statuses = withIds
   if (probe) {
     const probed: RoutecraftModelStatus[] = []
     for (const st of statuses) {
@@ -125,7 +131,7 @@ async function refreshRegistry($: $, probe: boolean): Promise<string[]> {
       }
       let verdict: RoutecraftModelStatus['probe'] = 'error'
       try {
-        const r = await $.model.complete({ model: st.alias, prompt: 'Reply with the single word OK.', maxTokens: 5, timeoutMs: 30_000 })
+        const r = await $.model.complete({ model: st.resolvedId ?? st.alias, prompt: 'Reply with the single word OK.', maxTokens: 5, timeoutMs: 30_000 })
         if (r.isAnswered || r.reason === 'empty-reply') verdict = 'ok'
         else if (r.reason === 'api-error') {
           const kind = String(r.error)
@@ -142,13 +148,51 @@ async function refreshRegistry($: $, probe: boolean): Promise<string[]> {
       }
       const { failedInSession, ...rest } = st
       probed.push({ ...rest, probe: verdict, ...(failedInSession && verdict !== 'ok' ? { failedInSession } : {}) })
-      notes.push(`${st.role} → ${st.alias}: ${verdict}`)
+      notes.push(`${st.role} → ${st.alias} (${st.resolvedId ?? 'unresolved'}): ${verdict}`)
     }
     statuses = probed
   }
   await update($, modelsA, () => statuses)
   await refreshUsage($)
   return notes
+}
+
+type Resolved = { id: string; by: string }
+
+/** The full id turn.step must send for an alias: the engine resolves aliases for agents, not for requests. */
+async function resolveId($: $, alias: string): Promise<Resolved | null> {
+  if (isFullId(alias)) return { id: alias, by: 'configured id' }
+  const fam = familyOf(alias)
+  if (!fam) return null
+  const fromEnv =
+    fam === 'haiku' ? await $.env.get('ANTHROPIC_DEFAULT_HAIKU_MODEL')
+    : fam === 'sonnet' ? await $.env.get('ANTHROPIC_DEFAULT_SONNET_MODEL')
+    : fam === 'opus' ? await $.env.get('ANTHROPIC_DEFAULT_OPUS_MODEL')
+    : await $.env.get('ANTHROPIC_DEFAULT_FABLE_MODEL')
+  if (fromEnv) return { id: fromEnv, by: `ANTHROPIC_DEFAULT_${fam.toUpperCase()}_MODEL` }
+  try {
+    const seen = (await $.store.get('resolved')) as Record<string, unknown> | undefined
+    const id = seen?.[fam]
+    if (typeof id === 'string' && id.length > 0) return { id, by: 'observed answering earlier' }
+  } catch {
+    // Fall through to the session model's naming.
+  }
+  const session = await $.session.model()
+  const derived = deriveId(alias, session)
+  if (!derived) return null
+  return { id: derived, by: derived === session ? 'the session model' : `derived from ${session} (unverified)` }
+}
+
+/** Remembers which id answered for a family, so later sessions send a confirmed id. */
+async function rememberId($: $, id: string) {
+  const fam = familyOf(id)
+  if (!fam || !isFullId(id)) return
+  try {
+    const seen = ((await $.store.get('resolved')) as Record<string, string> | undefined) ?? {}
+    if (seen[fam] !== id) await $.store.set('resolved', { ...seen, [fam]: id })
+  } catch {
+    // Resolution falls back to derivation.
+  }
 }
 
 function snapshotActive(d: ReturnType<typeof decide>, now: number, skills: RoutecraftActive['skills'], orchestrated: boolean): RoutecraftActive {
@@ -172,6 +216,16 @@ function snapshotActive(d: ReturnType<typeof decide>, now: number, skills: Route
   }
 }
 
+/** Pins the full id a routed decision sends; an alias that cannot be resolved keeps the current model. */
+async function withSend($: $, snap: RoutecraftActive): Promise<RoutecraftActive> {
+  if (snap.action !== 'route' || !snap.model) return snap
+  const r = await resolveId($, snap.model)
+  if (!r) {
+    return { ...snap, action: 'preserve', model: null, reasons: [...snap.reasons, 'ALIAS_UNRESOLVED'], explain: [...snap.explain, `Could not resolve ${snap.model} to a model id: keeps the current model.`] }
+  }
+  return { ...snap, sendModel: r.id, resolvedBy: r.by, explain: [...snap.explain, `Sends ${r.id} (${r.by}).`] }
+}
+
 /** Everything `decide` needs, read without writing anything (explain shares it). */
 async function routeContext($: $) {
   const cfg = await loadConfig($)
@@ -183,7 +237,16 @@ async function routeContext($: $) {
   const { policy } = await modelPolicy($)
   const sessionModel = await $.session.model()
   const now = await $.clock.now()
-  const prev: PrevRoute | null = active ? { taskCategory: active.taskCategory, role: active.role, model: active.model, at: active.startedAt } : null
+  let prev: PrevRoute | null = active ? { taskCategory: active.taskCategory, role: active.role, model: active.model, at: active.startedAt } : null
+  if (!prev) {
+    // A resumed session: its last task route, if recent enough (decide applies the TTL).
+    try {
+      const saved = (await $.store.get(`task:${await $.session.id()}`)) as PrevRoute | undefined
+      if (saved && typeof saved.at === 'number' && typeof saved.taskCategory === 'string') prev = { taskCategory: saved.taskCategory, role: saved.role ?? null, model: saved.model ?? null, at: saved.at }
+    } catch {
+      prev = null
+    }
+  }
   return { cfg, ctx: { mode, config: cfg, now, prev, sessionModel, lock, models, policy, contextTokens: usage?.contextTokens }, active }
 }
 
@@ -215,7 +278,10 @@ async function persistRecord($: $, rec: RoutecraftRecord, limit: number) {
     const idx = await $.store.get('sessions')
     const sessions = (Array.isArray(idx) ? (idx as string[]) : []).filter(s => s !== sid)
     const keep = [sid, ...sessions].slice(0, 20)
-    for (const old of sessions.slice(19)) await $.store.delete(`history:${old}`)
+    for (const old of sessions.slice(19)) {
+      await $.store.delete(`history:${old}`)
+      await $.store.delete(`task:${old}`)
+    }
     await $.store.set('sessions', keep)
   } catch {
     // History is a convenience: a failed write never affects routing.
@@ -223,6 +289,11 @@ async function persistRecord($: $, rec: RoutecraftRecord, limit: number) {
 }
 
 async function resetSession($: $) {
+  try {
+    await $.store.delete(`task:${await $.session.id()}`)
+  } catch {
+    // Nothing stored for this session.
+  }
   await update($, activeA, () => null)
   await update($, pendingA, () => null)
   await update($, runA, () => null)
@@ -299,6 +370,10 @@ async function runCommand($: $, args: string): Promise<string> {
       if (!rest) return `Usage: /${CMD} explain <task>`
       const { ctx } = await routeContext($)
       const d = decide(rest, ctx)
+      if (d.action === 'route' && d.model) {
+        const r = await resolveId($, d.model).catch(() => null)
+        d.explain.push(r ? `Would send ${r.id} (${r.by}).` : `Could not resolve ${d.model} to an id: would keep the current model.`)
+      }
       const skills = d.action === 'passthrough' ? { picks: [], missing: [], excluded: [] } : matchSkills(rest, d.taskCategory, await read($, registryA), cfg.maxSkills)
       return explainText(rest, d, skills, planRun(d.taskCategory, rest, cfg.maxHelpers), ctx.sessionModel)
     }
@@ -344,7 +419,8 @@ async function runCommand($: $, args: string): Promise<string> {
       const match = matchSkills(rest, d.taskCategory, await read($, registryA), cfg.maxSkills)
       const plan = planRun(d.taskCategory, rest, cfg.maxHelpers)
       // The route is set here, not by prompt.submit: a plugin's own submission may not pass its own hooks.
-      await update($, pendingA, () => snapshotActive(d, ctx.now, match.picks, plan.helpers.length > 0))
+      const snap = await withSend($, snapshotActive(d, ctx.now, match.picks, plan.helpers.length > 0))
+      await update($, pendingA, () => snap)
       await update($, runA, () => ({ text: rest, plan: plan.steps, createdAt: ctx.now }))
       const notes = plan.helpers.length > 0 ? [orchestrationContext(plan, match.picks, cfg.maxHelpers)] : []
       const guidance = skillGuidance(match.picks)
@@ -353,14 +429,23 @@ async function runCommand($: $, args: string): Promise<string> {
       $.clock.after(0, () => {
         void startRun($, rest, notes.join('\n\n'))
       })
-      return [`Routing this task (${d.category}, model ${d.model ?? 'unchanged'}); your text is sent as typed:`, ...plan.steps.map(s => `  ${s}`)].join('\n')
+      return [`Routing this task (${d.category}, model ${snap.sendModel ?? 'unchanged'}); your text is sent as typed:`, ...plan.steps.map(s => `  ${s}`)].join('\n')
     }
-    case 'history':
-      return historyText(await read($, recentA))
+    case 'history': {
+      if (!restParts.includes('--all')) return historyText(await read($, recentA))
+      const idx = await $.store.get('sessions')
+      const sessions = Array.isArray(idx) ? (idx as string[]) : []
+      const parts: string[] = []
+      for (const sid of sessions.slice(0, 5)) {
+        const list = await $.store.get(`history:${sid}`)
+        parts.push(`Session ${sid.slice(0, 8)}:`, historyText(Array.isArray(list) ? (list as RoutecraftRecord[]) : []))
+      }
+      return parts.length ? parts.join('\n') : 'No stored history.'
+    }
     case 'reset': {
       await resetSession($)
       if (restParts.includes('--all')) {
-        for (const k of await $.store.keys()) if (k.startsWith('history:') || k === 'sessions' || k === 'config') await $.store.delete(k)
+        for (const k of await $.store.keys()) if (k.startsWith('history:') || k.startsWith('task:') || k === 'sessions' || k === 'config' || k === 'resolved') await $.store.delete(k)
         await update($, modeA, () => 'balanced')
         await releaseLock($)
         return 'Cleared this session\'s routes and all stored RouteCraft history and settings (mode back to balanced).'
@@ -451,7 +536,8 @@ export const register: Register = on => {
         const context: string[] = []
         const guidance = d.category === 'continuation' ? undefined : skillGuidance(match.picks)
         if (guidance) context.push(guidance)
-        await update($, pendingA, () => snapshotActive(d, ctx.now, match.picks, false))
+        const snap = await withSend($, snapshotActive(d, ctx.now, match.picks, false))
+        await update($, pendingA, () => snap)
         if (context.length) input = { ...e, context: [...(e.context ?? []), ...context] }
       }
     } catch (err) {
@@ -498,10 +584,11 @@ export const register: Register = on => {
     try {
       if (e.agentId === undefined && (await read($, modeA)) !== 'off') {
         const a = await read($, activeA)
-        if (a && a.turnId === e.turnId && a.action === 'route' && a.model) {
+        if (a && a.turnId === e.turnId && a.action === 'route' && a.sendModel) {
           const models = await read($, modelsA)
-          const failed = models.some(m => m.failedInSession && familyOf(m.alias) === familyOf(a.model))
-          if (!failed && (familyOf(a.model) === undefined || familyOf(a.model) !== familyOf(e.model))) target = a.model
+          const failed = models.some(m => m.failedInSession && familyOf(m.alias) === familyOf(a.sendModel))
+          const differs = familyOf(a.sendModel) === undefined ? a.sendModel !== e.model : familyOf(a.sendModel) !== familyOf(e.model)
+          if (!failed && differs) target = a.sendModel
         }
       }
     } catch {
@@ -509,9 +596,12 @@ export const register: Register = on => {
     }
 
     const sent = target ? { ...e, model: target } : e
-    let chunks = 0
+    let contentSeen = false
     let fellBack = false
     let result
+    // Envelope chunks are held until content arrives: a request that fails with no content
+    // (an unknown model, say) streams only these, and they would draw the engine's error.
+    const held: TurnStepChunk[] = []
     const stream = next(sent)
     let settled = false
     try {
@@ -521,27 +611,42 @@ export const register: Register = on => {
           result = r.value
           break
         }
-        chunks += 1
+        if (target && !contentSeen && r.value.kind === 'engine') {
+          held.push(r.value)
+          continue
+        }
+        if (!contentSeen) {
+          contentSeen = true
+          for (const h of held.splice(0)) yield h
+        }
         yield r.value
       }
       settled = true
     } catch (err) {
       settled = true
-      // Only a request that failed before anything streamed is retried, once, on the engine's own model.
-      if (!target || chunks > 0 || next.signal.aborted) throw err
+      // Only a request that failed before any content is retried, once, on the engine's own model.
+      if (!target || contentSeen || next.signal.aborted) {
+        for (const h of held.splice(0)) yield h
+        throw err
+      }
       fellBack = true
     } finally {
       // Closed from above mid-stream (an interrupt): close the request beneath too, never replay it.
       if (!settled) await stream.return(undefined as never).catch(() => undefined)
     }
-    if (!fellBack && target && chunks === 0 && result && result.stopReason === null && result.usage === null && !next.signal.aborted) fellBack = true
+    if (!fellBack && target && !contentSeen && result && result.stopReason === null && result.usage === null && !next.signal.aborted) fellBack = true
     if (fellBack) result = yield* next(e)
+    else for (const h of held.splice(0)) yield h
 
     try {
       const now = await $.clock.now()
       const u = fromApi(result?.usage ?? null)
       const answered = result?.usage?.model
-      if (answered) await update($, usageA, v => addByModel(v, answered, u, now))
+      if (answered) {
+        await update($, usageA, v => addByModel(v, answered, u, now))
+        // Only main-loop answers teach the resolver: subagents may run on the Agent tool's own alias table.
+        if (e.agentId === undefined) await rememberId($, answered)
+      }
       if (e.agentId === undefined) {
         await update($, activeA, a => {
           if (!a || a.turnId !== e.turnId) return a
@@ -559,7 +664,16 @@ export const register: Register = on => {
         })
         if (fellBack && target) {
           await update($, modelsA, list => list.map(m => (familyOf(m.alias) === familyOf(target) ? { ...m, failedInSession: true } : m)))
-          $.ui.toast(`RouteCraft: ${target} failed before streaming; this request went to ${e.model}. ${target} is skipped for the rest of the session.`)
+          if (familyOf(target)) {
+            const seen = (await $.store.get('resolved')) as Record<string, string> | undefined
+            if (seen?.[familyOf(target)!] === target) {
+              const { [familyOf(target)!]: _drop, ...rest } = seen
+              await $.store.set('resolved', rest)
+            }
+          }
+          const line = `${target} returned no response; this request went to ${e.model} instead (one fallback). ${target} is skipped for the rest of the session.`
+          $.ui.log(line)
+          $.ui.toast(`RouteCraft: ${line}`)
         } else if (target && answered) {
           await update($, modelsA, list => list.map(m => (familyOf(m.alias) === familyOf(answered) ? { ...m, observedId: answered } : m)))
         }
@@ -580,6 +694,8 @@ export const register: Register = on => {
           await update($, helpersA, list =>
             pruneHelpers(list.map(h => (h.agentId === e.agentId ? { ...h, status, endedAt: now, ...(result ? { result } : {}), ...(e.usage?.model ? { model: e.usage.model } : {}) } : h))),
           )
+          const h = helpers.find(x => x.agentId === e.agentId)
+          $.ui.log(`helper ${h?.type ?? e.agentId.slice(0, 8)} (${h?.origin === 'orchestrated' ? 'via /route run' : 'Claude-requested'}) on ${e.usage?.model ?? h?.model ?? 'unknown'} ended ${status}${result ? ` · result ${result.status}, ${result.changedFiles.length} changed, ${result.unresolved.length} unresolved` : ' · no structured result'}`)
           if (status !== 'done') $.ui.toast(`RouteCraft: helper ${e.agentId.slice(0, 8)} ended ${status}`)
         }
       } else {
@@ -608,6 +724,10 @@ export const register: Register = on => {
           }
           await update($, recentA, list => [rec, ...list].slice(0, RECENT_LIMIT))
           await persistRecord($, rec, cfg.historyLimit)
+          if (!e.isAborted) {
+            const task: PrevRoute = { taskCategory: a.taskCategory, role: a.role, model: a.model, at: now }
+            await $.store.set(`task:${await $.session.id()}`, task).catch(() => undefined)
+          }
         }
         await refreshUsage($)
         await reconcileHelpers($)
@@ -659,7 +779,12 @@ export const register: Register = on => {
             if (wanted) {
               const alias = cfg.roles[wanted]
               const { policy } = await modelPolicy($)
-              if (availability(alias, await read($, modelsA), policy).ok) model = alias
+              if (availability(alias, await read($, modelsA), policy).ok) {
+                // The Agent tool resolves aliases on its own table (live: haiku -> an older Haiku than requests use),
+                // so a confirmed id keeps helpers on the same model as routed requests; an unconfirmed one is not risked.
+                const r = await resolveId($, alias).catch(() => null)
+                model = r && !r.by.includes('unverified') ? r.id : alias
+              }
             }
           }
           if (model || adm.prompt !== e.prompt) input = { ...e, prompt: adm.prompt, ...(model ? { model } : {}) }

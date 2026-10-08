@@ -25,7 +25,8 @@ export function buildRegistry(commands: readonly CommandLike[], enabledPlugins: 
   return { scannedAt: now, enabled, disabledPlugins: disabledPlugins.sort() }
 }
 
-type Candidate = { match: RegExp }
+/** `builtin`: a built-in command may match; otherwise only installed user/plugin skills do (built-in `debug` is session logging, not code debugging). */
+type Candidate = { match: RegExp; builtin?: true }
 type Recommendation = { name: string; source: string }
 
 type IntentRule = {
@@ -47,7 +48,7 @@ const RULES: IntentRule[] = [
   {
     intent: 'mods',
     when: /\bclaude code mods?\b|\bmods? (?:api|hooks?)\b|\bhooks module\b|\bplugin-authoring\b|\b(?:write|build|create|make|fix|debug) (?:a |the |this |my )?mod\b/i,
-    prefer: [{ match: /^plugin-authoring$/ }],
+    prefer: [{ match: /^plugin-authoring$/, builtin: true }],
     required: true,
   },
   {
@@ -83,7 +84,7 @@ const RULES: IntentRule[] = [
       { match: /(?:^|:)prompt-injection-defense$/ },
       { match: /(?:^|:)secret-hygiene$/ },
       { match: /(?:^|:)auth-hardening$/ },
-      { match: /(?:^|:)security-review$/ },
+      { match: /(?:^|:)security-review$/, builtin: true },
     ],
     recommend: [{ name: 'claude-security-skills (prompt-injection-defense, secret-hygiene, auth-hardening)', source: 'GoldenWing-360/claude-security-skills' }],
     categories: WORK,
@@ -111,7 +112,7 @@ const RULES: IntentRule[] = [
   {
     intent: 'review',
     when: /\bcode review\b|\breview (?:this|the|my|our) (?:pr|pull request|diff|change|changes|code|branch|patch)\b|\breview\b/i,
-    prefer: [{ match: /^code-review$/ }, { match: /(?:^|:)code-review$/ }, { match: /(?:^|:)requesting-code-review$/ }],
+    prefer: [{ match: /(?:^|:)code-review$/ }, { match: /^code-review$/, builtin: true }, { match: /(?:^|:)requesting-code-review$/ }],
     categories: WORK,
   },
   {
@@ -144,7 +145,7 @@ const RULES: IntentRule[] = [
   {
     intent: 'verification',
     when: /\bverify\b|\bverification\b|\bmake sure (?:it|this|that) works\b|\bconfirm (?:it|that|this) works\b|\bdouble-?check\b/i,
-    prefer: [{ match: /^superpowers:verification-before-completion$/ }, { match: /(?:^|:)verification-before-completion$/ }],
+    prefer: [{ match: /^superpowers:verification-before-completion$/ }, { match: /(?:^|:)verification-before-completion$/ }, { match: /^verify$/, builtin: true }],
     recommend: [{ name: 'superpowers:verification-before-completion', source: 'obra/superpowers' }],
     categories: WORK,
   },
@@ -219,7 +220,7 @@ export function matchSkills(
     if (hit(a, rule.when) !== 'yes') continue
     let found = false
     for (const cand of rule.prefer) {
-      const entry = entries.find(e => cand.match.test(e.name))
+      const entry = entries.find(e => cand.match.test(e.name) && (e.source !== 'builtin' || cand.builtin === true))
       if (entry && take(entry, rule.intent, `asked for ${rule.intent}; installed`, rule.required)) {
         found = true
         break
@@ -264,7 +265,7 @@ export function missingCatalog(registry: RoutecraftRegistry | null): { name: str
   const out: { name: string; source: string }[] = []
   const seen = new Set<string>()
   for (const rule of RULES) {
-    const installed = rule.prefer.some(c => entries.some(e => c.match.test(e.name)))
+    const installed = rule.prefer.some(c => entries.some(e => c.match.test(e.name) && (e.source !== 'builtin' || c.builtin === true)))
     if (installed) continue
     for (const r of rule.recommend ?? []) {
       if (seen.has(r.name)) continue

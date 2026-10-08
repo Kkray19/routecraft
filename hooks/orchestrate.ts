@@ -3,6 +3,7 @@
 
 import type { RoutecraftCategory, RoutecraftHelper, RoutecraftRole, RoutecraftSkillPick } from '../types'
 import type { RouterConfig } from './config'
+import { classify } from './policy'
 
 export type HelperRole = 'scout' | 'builder' | 'reviewer' | 'verifier'
 export const HELPER_ROLES: readonly HelperRole[] = ['scout', 'builder', 'reviewer', 'verifier']
@@ -86,9 +87,11 @@ export type RunPlan = { steps: string[]; helpers: { role: HelperRole; parallel: 
 
 /** What `/route run` asks for: the smallest helper set that helps, never a fixed team. */
 export function planRun(category: RoutecraftCategory, text: string, maxHelpers: number): RunPlan {
-  const t = text.toLowerCase()
-  const wantsReview = /\breview\b|\baudit\b/.test(t)
-  const wantsChange = /\b(?:implement|add|build|fix|change|refactor|update|write|create|migrate)\b/.test(t)
+  // The classifier's own signals: negated, quoted or merely mentioned words ("the add function") do not count.
+  const s = classify(text).signals
+  const readOnly = /\bread[- ]only\b|\bdon'?t (?:change|modify|edit)\b|\bwithout (?:changing|editing)\b/i.test(text)
+  const wantsReview = s.engineering.includes('review')
+  const wantsChange = !readOnly && s.engineering.some(x => x === 'implement' || x === 'fix' || x === 'change' || x === 'refactor' || x === 'broad-edit')
   const helpers: RunPlan['helpers'] = []
   if (category === 'routine' || category === 'uncertain' || category === 'continuation') {
     return { steps: ['Small or unclear task: handle it directly in the main session; no helpers.'], helpers }

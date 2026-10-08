@@ -21,7 +21,7 @@ export function routeLabel(a: RoutecraftActive | null): string {
   if (a.action === 'passthrough') return 'off (pass-through)'
   if (a.action === 'preserve') return `current model kept${a.observedModel ? ` (observed ${a.observedModel})` : ''}`
   const obs = a.observedModel ? ` → observed ${a.observedModel}` : ''
-  return `${a.model} [${a.status}]${obs}`
+  return `${a.sendModel ?? a.model} [${a.status}]${obs}`
 }
 
 export function lockLabel(lock: RoutecraftLock | null): string {
@@ -34,6 +34,7 @@ export function modelsTable(models: readonly RoutecraftModelStatus[], cfg: Route
     const alias = cfg.roles[role]
     const st = models.find(m => m.role === role)
     const parts = [
+      `sends ${st?.resolvedId ?? 'unresolved'}${st?.resolvedBy ? ` (${st.resolvedBy})` : ''}`,
       `settings: ${st?.policy ?? 'unknown'}`,
       `probe: ${st?.probe ?? 'unprobed'}`,
       st?.observedId ? `observed: ${st.observedId}` : 'observed: not yet',
@@ -114,7 +115,7 @@ export function explainText(task: string, d: Decision, skills: SkillMatch, plan:
     `Model: ${d.action === 'route' ? d.model : d.action === 'passthrough' ? 'unchanged (routing off)' : `unchanged (${sessionModel})`} · role ${d.role ?? '—'}`,
     `Reasons: ${d.reasons.join(', ')}`,
     ...d.explain.map(x => `  · ${x}`),
-    `Skills (max ${skills.picks.filter(p => !p.required).length ? 'cap applied' : 'none matched'}): ${skills.picks.length ? skills.picks.map(p => `${p.name} — ${p.why}${p.required ? ' (required)' : ''}`).join('; ') : 'none'}`,
+    `Skills (guidance, up to 3 + required): ${skills.picks.length ? skills.picks.map(p => `${p.name} — ${p.why}${p.required ? ' (required)' : ''}`).join('; ') : 'none'}`,
   ]
   if (skills.excluded.length) lines.push(`Excluded: ${skills.excluded.map(x => `${x.name} (${x.why})`).join('; ')}`)
   if (skills.missing.length) lines.push(`Recommended but not installed (not installed automatically): ${skills.missing.map(m => `${m.name} from ${m.source}`).join('; ')}`)
@@ -156,5 +157,5 @@ export const HELP = (c: string) =>
     `/${c} model auto|<alias or id> — set or release a manual lock`,
     `/${c} skills — installed inventory · /${c} refresh [--probe] — rescan (probe makes one tiny request per role)`,
     `/${c} run <task> — run through routing with bounded delegation`,
-    `/${c} history · /${c} reset [--all] · /${c} pane`,
+    `/${c} history [--all] · /${c} reset [--all] · /${c} pane`,
   ].join('\n')
