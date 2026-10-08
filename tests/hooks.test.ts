@@ -262,10 +262,9 @@ describe('helpers', () => {
     expect(plan).toMatch(/routecraft:scout \(parallel, read-only\)/)
     expect(w.prompts.length).toBe(0)
     await clock.advance(1)
-    // This CLI's test kit answers no session.append, so the labeled fallback carries the note; the task text leads unchanged.
-    const sent = w.prompts[0]?.text ?? ''
-    expect(sent.startsWith('Find the root cause of the intermittent deadlock and fix it')).toBe(true)
-    expect(sent + w.appended.join('\n')).toMatch(/RouteCraft orchestration/)
+    // The plan travels as a model-only appended row; the task text is sent exactly as typed.
+    expect(w.prompts[0]?.text).toBe('Find the root cause of the intermittent deadlock and fix it')
+    expect(w.appended.join('\n')).toMatch(/RouteCraft orchestration/)
     await $.turn.start({ text: 'x', turnId: 't1' })
     expect((await state($, 'active')).orchestrated).toBe(true)
 
@@ -296,6 +295,17 @@ describe('helpers', () => {
     expect(own.agentId).toBeDefined()
     const clash = await $.agent.spawn(spawnInput({ subagentType: 'routecraft:builder', prompt: 'OBJECTIVE: also\nOWNED FILES: src/scheduler.ts' }) as any)
     expect(clash.deny).toMatch(/already owns/)
+  })
+
+  it('/route run: a refused note follows the task text under a label, never replacing it', async ($, on) => {
+    const w = world({ denyAppend: true })
+    const clock = stub(on, w)
+    await boot($)
+    await run($, 'run Find the root cause of the intermittent deadlock')
+    await clock.advance(1)
+    const sent = w.prompts[0]?.text ?? ''
+    expect(sent.startsWith('Find the root cause of the intermittent deadlock\n\n[RouteCraft /route run note]')).toBe(true)
+    expect(sent).toMatch(/RouteCraft orchestration/)
   })
 
   it("Claude-requested agents keep an explicit model and are not capped", async ($, on) => {

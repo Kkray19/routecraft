@@ -27,6 +27,7 @@ export type World = {
   appended: string[]
   toolCalls: string[]
   denyTools: boolean
+  denyAppend: boolean
 }
 
 export const RESOLVE: Record<string, string> = { haiku: 'claude-haiku-5-5', sonnet: 'claude-sonnet-5-5', opus: 'claude-opus-5-5' }
@@ -56,6 +57,7 @@ export function world(over: Partial<World> = {}): World {
     appended: [],
     toolCalls: [],
     denyTools: false,
+    denyAppend: false,
     ...over,
   }
 }
@@ -96,9 +98,11 @@ export function stub(on: any, w: World) {
     return { value: undefined }
   })
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('session.append', ($: any, e: any) => {
+  on('session.append', ($: any, e: any, next: any) => {
+    // Kits from 2.1.294 store the row beneath; record it and pass it on.
+    if (w.denyAppend) return { deny: 'appends are refused here' }
     w.appended.push(JSON.stringify(e?.message?.content ?? e))
-    return { value: { message: e?.message, uuid: `row-${w.appended.length}` } }
+    return next(e)
   })
   on('model.complete', () => {
     w.modelCalls += 1

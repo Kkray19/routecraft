@@ -2,7 +2,7 @@
 
 A Claude Code mod that picks an available model for each turn, matches the skills you actually have installed, and keeps helper agents bounded. It shows what it chose and why, in a band above the prompt, in a pane, and through `/route`.
 
-Built against Claude Code 2.1.293's installed Mods declarations; tests run with `claude plugin test` (CLI 2.1.292).
+Built against Claude Code 2.1.293's installed Mods declarations. Tests and live smoke runs used CLI 2.1.292, and the suite was re-run after the CLI auto-updated to 2.1.294 (102/102 passing).
 
 ## What happens automatically
 
@@ -20,7 +20,7 @@ When a prompt you typed is submitted (and mode isn't `off`):
    | Not enough evidence, or confidence below 0.55 | keeps the current model |
 
    Economy prefers the cheaper adequate role, and Quality leans toward reasoning. Neither mode bypasses restrictions. Off passes everything through unchanged.
-3. **The real request model changes.** The `turn.step` hook sends each main-loop request of the turn with `next({ ...e, model })`. The route is fixed when the turn starts and is reused for every request in the turn. Subagent steps (those with an `agentId`) are never rewritten by the parent's route. Each request records the model the API reports as answering.
+3. **The real request model changes.** `turn.step` does not resolve aliases (live: `haiku` → `unrecognized_model`), so each alias is resolved to a full id: a configured id, else `ANTHROPIC_DEFAULT_<FAMILY>_MODEL`, else an id seen answering a main-loop request, else one derived from the session model's naming (labeled unverified). The router The `turn.step` hook sends each main-loop request of the turn with `next({ ...e, model })`. The route is fixed when the turn starts and is reused for every request in the turn. Subagent steps (those with an `agentId`) are never rewritten by the parent's route. Each request records the model the API reports as answering.
 4. **Skill guidance.** RouteCraft selects at most three complementary skills from the engine's own command list, plus any platform-required skill (for example `plugin-authoring` for mod work). It names them in a model-only `context` note as guidance: "load it with the Skill tool if it fits". It doesn't inject SKILL.md bodies, and a skill grants no extra permissions. Calls to the `Skill` tool are observed, so the pane can say whether a suggested skill was actually invoked.
 5. **Agent launches Claude requests.** These go through `agent.spawn`:
    - RouteCraft's own helpers get a model chosen for that work unit, a result contract, and limits: 2 at a time, no nesting, builders must declare `OWNED FILES` and never overlap.
@@ -55,7 +55,7 @@ An unavailable model means one of these: blocked by settings, a `--probe` verdic
 
 ## Failure behavior
 
-- If a routed request fails before any chunk streams, it is retried **once** on the engine's original model. That alias is then skipped for the rest of the session. A request that already streamed is never replayed. Tools aren't touched, so no edit or shell command is rerun.
+- If a routed request fails before any content streams, it is retried **once** on the engine's original model. Envelope chunks are held until content arrives, so a failed attempt draws no error. Verified live with a nonexistent id. That alias is then skipped for the rest of the session. A request that already streamed is never replayed. Tools aren't touched, so no edit or shell command is rerun.
 - A hook that errors before calling `next` falls through to normal Claude Code behavior. Bookkeeping after `next` is wrapped, so the continuation is never called twice.
 - Native permission checks are untouched. RouteCraft observes only the `Skill` tool and never answers or retries tool calls.
 - When a downgrade would re-cache more than 80k context tokens, the current model is kept (`CACHE_STICKY`). A low-confidence switch is also held back.
@@ -105,4 +105,6 @@ The durable source is `~/Developer/routecraft` (a git repository). A Claude Code
 - Skill selection is guidance. The engine has no per-turn native enforcement, and RouteCraft reports whether the skill was actually invoked.
 - Scout and Reviewer keep `Bash` for read-only inspection. Their read-only promise for shell commands rests on their instructions and your native permission rules.
 - A `/model` lock is detected only for changes made during the session. A model chosen at launch is the baseline.
+- The Agent tool resolves aliases on its own table (live: `haiku` → `claude-haiku-4-5-20251001`). Helpers therefore get a confirmed full id when one exists, and subagent answers never teach the resolver.
+- Desktop surface: the band and pane trees validate for `desktop` in tests, but a live Desktop render has not been verified.
 - Cross-session messaging is not used.
