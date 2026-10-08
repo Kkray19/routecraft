@@ -1,0 +1,9 @@
+{
+  "name": "routecraft",
+  "version": "0.1.0",
+  "description": "Routes each turn to an appropriate available model, matches installed skills, and bounds specialist agents, showing what it chose and why.",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "Krish Kowli"
+  }
+}
