@@ -1445,7 +1445,7 @@ export const register: Register = on => {
         {recent.length === 0 ? <Text dimColor>none yet</Text> : null}
         {recent.slice(0, 6).map((r, i) => (
           <Text key={`rc-recent-${i}`} wrap="truncate-end" dimColor={i > 0}>
-            {`${r.category} → ${r.requested ?? 'kept'} (observed ${r.observed ?? 'unknown'}) [${r.status}] ${r.steps} req · ${fmtUsage(r.usage)}`}
+            {`${r.category} → ${r.requested ?? 'kept'} (observed ${r.observed ?? 'unknown'})${r.action === 'route' ? ` [${r.status}]` : ''} ${r.steps} req · ${fmtUsage(r.usage)}`}
           </Text>
         ))}
         {section('Observed usage')}

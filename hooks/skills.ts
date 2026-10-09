@@ -151,7 +151,8 @@ const RULES: IntentRule[] = [
   },
   {
     intent: 'docs',
-    when: /\breadme\b|\bdocumentation\b|\brunbook\b|\bdocument (?:this|the|our)\b/i,
+    // Writing docs, not reading them: "read the README" is not a documentation task.
+    when: /\b(?:write|writing|update|create|draft|improve|rewrite|add)\b[^.]{0,30}\b(?:readme|docs|documentation|runbook)\b|\bdocument (?:this|the|our)\b/i,
     prefer: [{ match: /(?:^|:)documentation$/ }],
     categories: WORK,
   },

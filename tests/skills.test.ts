@@ -27,6 +27,11 @@ describe('matching', () => {
     expect(names('Review this PR for correctness')).toEqual(['engineering:code-review'])
   })
 
+  test('LIVE REGRESSION (desktop): reading a README is not a documentation task; writing one is', () => {
+    expect(names("Use two scouts to read the project's main entry file and its README. Read-only.")).toEqual([])
+    expect(names('Update the README install section')).toEqual(['engineering:documentation'])
+  })
+
   test('a generic code change triggers no security, architecture or governance skills', () => {
     expect(names('Add a --verbose flag to the CLI')).toEqual([])
   })

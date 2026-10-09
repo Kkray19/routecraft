@@ -228,7 +228,7 @@ export function historyText(recent: readonly RoutecraftRecord[]): string {
     'Recent routes (newest first; metadata only, no prompt text):',
     ...recent.slice(0, 20).map(r => {
       const t = new Date(r.at).toISOString().slice(11, 19)
-      return `  ${t} ${r.category.padEnd(12)} ${(r.requested ?? 'kept').padEnd(8)} → ${r.observed ?? 'unknown'} [${r.status}] ${Math.round(r.durationMs / 1000)}s · ${r.steps} req · ${fmtUsage(r.usage)} · ${r.reasons.join(',')}${r.orchestrated ? ' · run' : ''}${r.helpers ? ` · ${r.helpers} helpers` : ''}`
+      return `  ${t} ${r.category.padEnd(12)} ${(r.requested ?? 'kept').padEnd(8)} → ${r.observed ?? 'unknown'}${r.action === 'route' ? ` [${r.status}]` : ''} ${Math.round(r.durationMs / 1000)}s · ${r.steps} req · ${fmtUsage(r.usage)} · ${r.reasons.join(',')}${r.orchestrated ? ' · run' : ''}${r.helpers ? ` · ${r.helpers} helpers` : ''}`
     }),
   ].join('\n')
 }
