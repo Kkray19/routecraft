@@ -520,10 +520,11 @@ describe('local refresh, off mode, narrow layouts', () => {
       for (const columns of [100, 40]) {
         const ui = await $.ui.mount({ ...PANE(columns), surface } as any)
         await ui.press({ key: 'rc-collapse-all' })
-        expect(await ui.find({ type: 'Text', text: /1\/4 work units · measured/ })).toBeDefined()
+        expect(await ui.find({ type: 'Text', text: /1\/4 units, measured/ })).toBeDefined()
         expect(await ui.find({ type: 'Text', text: /completion unknown/ })).toBeDefined() // the main session has no basis
         expect(await ui.find({ type: 'Text', text: /work units: 1\/4/ })).toBeUndefined() // collapsed
         await ui.press({ key: `rc-card-${a.agentId}` })
+        expect(await ui.find({ type: 'Text', text: /basis: 1\/4 work units · measured/ })).toBeDefined()
         expect(await ui.find({ type: 'Text', text: /work units: 1\/4 \(agent's task list\)/ })).toBeDefined()
         expect(await ui.find({ type: 'Text', text: /remaining: .*insufficient data/ })).toBeDefined()
         await ui.press({ key: 'rc-collapse-all' })

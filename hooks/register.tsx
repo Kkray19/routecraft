@@ -52,6 +52,8 @@ import {
   pruneTasks,
   recordRun,
   restartMain,
+  shortEta,
+  shortProgress,
   sanitizePerf,
   shortModel,
   snapshotWorkflow,
@@ -1052,7 +1054,9 @@ export const register: Register = on => {
         await update($, activeA, a => {
           if (!a || a.turnId !== e.turnId) return a
           const observed = answered ?? a.observedModel
-          const status = fellBack ? ('fallback' as const) : target && answered ? ('observed' as const) : target ? ('applied' as const) : a.status
+          // Already on the routed model: the response confirms it just as a switch would.
+          const confirmed = !target && answered !== undefined && a.action === 'route' && familyOf(answered) === familyOf(a.sendModel ?? a.model)
+          const status = fellBack ? ('fallback' as const) : (target && answered) || confirmed ? ('observed' as const) : target ? ('applied' as const) : a.status
           return {
             ...a,
             steps: a.steps + 1,
@@ -1341,6 +1345,45 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         <Box flexDirection="row" flexWrap="wrap" gap={1}>
+          {section('Progress')}
+          <Button key="rc-expand-all" label="Expand" plain onPress={() => void update($, expandedA, () => allCards.map(c => c.id).slice(0, 30))} />
+          <Button key="rc-collapse-all" label="Collapse" plain onPress={() => void update($, expandedA, () => [])} />
+        </Box>
+        {sum ? (
+          <Box flexDirection="column">
+            <Text wrap="wrap">{`${wf?.orchestrated ? 'run' : 'workflow'} · ${fmtDur((wf?.endedAt ?? now) - (wf?.startedAt ?? now))}${wf?.endedAt ? ' total' : ''} · main: ${mainPhase(wf!, helpers)}`}</Text>
+            <Text wrap="truncate-end">{`${bar(sum.progress.fraction, barW)} ${shortProgress(sum.progress)}`}</Text>
+            <Text dimColor wrap="wrap">{sum.progress.fraction === null ? sum.progress.label : sum.progress.basis === 'planned-tasks' ? 'basis: planned helper tasks + synthesis; not time-weighted' : sum.progress.label}</Text>
+            <Text wrap="wrap">{`tasks: ${(sum.lines[2] ?? '').replace(/^tasks: /, '')}`}</Text>
+            <Text wrap="wrap">{`left (helpers only): ${shortEta(path.overall) || 'done'}${path.chain.length ? ` · chain ${path.chain.join('→')}` : ''}`}</Text>
+            {wf && (wf.scopeChanges.length > 0 || wf.retries.length > 0) ? <Text color="warning" wrap="wrap">{`scope: ${wf.scopeChanges.join(' | ') || 'none'} · retries: ${wf.retries.join(' | ') || 'none'}`}</Text> : null}
+          </Box>
+        ) : (
+          <Text dimColor wrap="wrap">No workflow yet. Agents show here as they start; /route run builds a planned one.</Text>
+        )}
+        {allCards.map(card => {
+          const v = cardView(card, now, path)
+          const open = expanded.includes(card.id)
+          const isEndedCard = isEnded(card)
+          const left = card.type === 'main session' || isEndedCard ? '' : shortEta(path.perCard[card.id] ?? { kind: 'none', reason: 'insufficient', detail: '' })
+          const since = card.lastActivityAt === undefined || isEndedCard || card.status === 'pending' ? '' : ` · active ${fmtDur(now - card.lastActivityAt)} ago`
+          const dur = card.status === 'pending' ? '' : ` · ${fmtDur((card.endedAt ?? now) - card.startedAt)}`
+          return (
+            <Box key={`rc-card-box-${card.id}`} flexDirection="column">
+              <Box flexDirection="row" gap={1}>
+                <Button key={`rc-card-${card.id}`} label={open ? '▾' : '▸'} plain onPress={() => void toggleCard($, card.id)} />
+                <Text color={colorOf(v.tone)} wrap="truncate-end">{`${v.glyph} ${card.role} · ${shortModel(card.model)} · ${card.status}${card.status === 'completed' && card.outcome && card.outcome !== 'done' ? ` (${card.outcome})` : ''}${card.phase && !isEndedCard ? ` · ${card.phase}` : ''}`}</Text>
+              </Box>
+              <Text dimColor wrap="truncate-end">{`  ${bar(v.progress.fraction, barW)} ${shortProgress(v.progress)}${dur}${since}`}</Text>
+              {left ? <Text dimColor wrap="truncate-end">{`  left: ${left}`}</Text> : null}
+              {open ? <Text wrap="wrap">{`  ${v.head}`}</Text> : null}
+              {open ? v.timing ? <Text dimColor wrap="wrap">{`  ${v.timing}`}</Text> : null : null}
+              {open ? <Text wrap="wrap">{`  basis: ${v.progress.label}${v.progress.note ? ` (${v.progress.note})` : ''}`}</Text> : null}
+              {open ? v.details.map((d, i) => <Text key={`rc-card-${card.id}-d${i}`} dimColor wrap="wrap">{`  · ${d}`}</Text>) : null}
+            </Box>
+          )
+        })}
+        <Box flexDirection="row" flexWrap="wrap" gap={1}>
           {MODES.map(m => (
             <Button key={`rc-mode-${m}`} label={m} variant={m === mode ? 'primary' : 'secondary'} onPress={() => void setMode($, m)} />
           ))}
@@ -1350,37 +1393,6 @@ export const register: Register = on => {
           <Button key="rc-refresh" label="Rescan" onPress={() => void refreshRegistry($, false)} />
           <Button key="rc-reset" label="Reset session" onPress={() => void resetSession($)} />
         </Box>
-        {section('Progress')}
-        {sum ? (
-          <Box flexDirection="column">
-            <Text wrap="wrap">{sum.lines[0]}</Text>
-            <Text wrap="wrap">{`${bar(sum.progress.fraction, barW)} ${sum.progress.label}${sum.progress.note ? ` (${sum.progress.note})` : ''}`}</Text>
-            <Text wrap="wrap">{sum.lines[2]}</Text>
-            <Text wrap="wrap">{sum.lines[3]}</Text>
-            <Text dimColor wrap="wrap">{sum.lines[4]}</Text>
-          </Box>
-        ) : (
-          <Text dimColor wrap="wrap">No workflow yet. Agents show here as they start; /route run builds a planned one.</Text>
-        )}
-        <Box flexDirection="row" flexWrap="wrap" gap={1}>
-          <Button key="rc-expand-all" label="Expand all" onPress={() => void update($, expandedA, () => allCards.map(c => c.id).slice(0, 30))} />
-          <Button key="rc-collapse-all" label="Collapse all" onPress={() => void update($, expandedA, () => [])} />
-        </Box>
-        {allCards.map(card => {
-          const v = cardView(card, now, path)
-          const open = expanded.includes(card.id)
-          return (
-            <Box key={`rc-card-box-${card.id}`} flexDirection="column">
-              <Box flexDirection="row" gap={1}>
-                <Button key={`rc-card-${card.id}`} label={open ? '▾' : '▸'} plain onPress={() => void toggleCard($, card.id)} />
-                <Text color={colorOf(v.tone)} wrap="truncate-end">{`${v.glyph} ${v.head}`}</Text>
-              </Box>
-              <Text dimColor wrap="wrap">{`  ${v.timing}`}</Text>
-              <Text wrap="wrap">{`  ${bar(v.progress.fraction, barW)} ${v.progress.label}${v.progress.note ? ` (${v.progress.note})` : ''}`}</Text>
-              {open ? v.details.map((d, i) => <Text key={`rc-card-${card.id}-d${i}`} dimColor wrap="wrap">{`    · ${d}`}</Text>) : <Text dimColor wrap="truncate-end">{`  remaining: ${v.eta}`}</Text>}
-            </Box>
-          )
-        })}
         {section(pending ? 'Proposed route (next turn)' : 'Route')}
         <Text wrap="wrap">{cut(`${routeLabel(shown)} · ${shown ? `${shown.category} · conf ${shown.confidence.toFixed(2)}` : ''}`)}</Text>
         {(shown?.explain ?? []).map((x, i) => (

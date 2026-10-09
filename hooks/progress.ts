@@ -879,6 +879,28 @@ export type CardView = {
   details: string[]
 }
 
+/** Short basis labels for narrow panels: what the number counts, and whether it was measured or planned. */
+export function shortProgress(p: Progress): string {
+  switch (p.basis) {
+    case 'work-units':
+      return `${p.done}/${p.total} units, measured${p.note ? ' (scope changed)' : ''}`
+    case 'milestones':
+      return `${p.done}/${p.total} milestones, planned${p.note ? ' (scope changed)' : ''}`
+    case 'planned-tasks':
+      return `${p.done}/${p.total} planned milestones`
+    case 'terminal':
+      return 'ended'
+    default:
+      return p.label === 'not started' ? 'not started' : 'completion unknown'
+  }
+}
+
+export function shortEta(eta: Eta): string {
+  if (eta.kind === 'done') return ''
+  if (eta.kind === 'range') return fmtRange(eta.lo, eta.hi)
+  return eta.reason === 'insufficient' ? 'insufficient data' : eta.reason === 'overrun' ? 'no estimate (running long)' : eta.reason === 'blocked' ? 'none (blocked)' : eta.reason === 'paused' ? 'none (waiting)' : eta.reason === 'unreachable' ? 'cannot finish as planned' : eta.reason === 'scope' ? 'none (scope changed)' : 'none (state unknown)'
+}
+
 export function activityText(t: RoutecraftTask, now: number): string {
   if (t.status === 'pending') return 'not started'
   if (isEnded(t)) return `ended ${fmtDur(now - (t.endedAt ?? t.statusSince))} ago (${t.evidence})`
