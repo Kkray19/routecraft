@@ -84,6 +84,8 @@ const RECENT_LIMIT = 30
 const PROGRESS_TOOL = 'mcp__routecraft__progress'
 const TICK_MS = 1_000
 const RECONCILE_MS = 5_000
+/** A workflow ends once its main turn is over and nothing has moved for this long (a notification may start another turn). */
+const SETTLE_MS = 8_000
 /** Origins whose text is the person's own request (or this plugin's /route run). */
 const CLASSIFIED_ORIGINS = new Set(['composer', 'bridge', 'sdk', 'scheduled-trigger', 'auto-continuation'])
 /** Built-in agent types that inherit the parent's model, so routing them overrides nothing they chose. */
@@ -392,11 +394,15 @@ async function learnFrom($: $, t: RoutecraftTask) {
 }
 
 /** Ends the workflow once its main turn is over and nothing it started is still alive. */
-async function settleWorkflow($: $, now: number) {
+async function settleWorkflow($: $, now: number, opts: { force?: boolean } = {}) {
   const wf = await read($, workflowA)
   if (!wf || wf.endedAt !== undefined || !isEnded(wf.main)) return
   const tasks = await read($, helpersA)
-  if (tasks.some(isActive)) return
+  if (!opts.force) {
+    if (tasks.some(isActive)) return
+    const last = Math.max(wf.main.endedAt ?? 0, ...tasks.map(t => t.endedAt ?? 0))
+    if (now - last < SETTLE_MS) return
+  }
   let done: RoutecraftWorkflow = wf
   for (const n of wf.nodes) if (!taskForNode(n.id, tasks)) done = addWorkflowScope(done, `planned ${n.role} was never started`)
   done = { ...done, endedAt: now }
@@ -538,9 +544,11 @@ async function reconcileTasks($: $) {
 /** One second tick: redraw the dashboard so elapsed times move. Never calls a model. */
 async function tick($: $) {
   try {
+    if (!(await trackingOn($))) return
     const tasks = await read($, helpersA)
     const wf = await read($, workflowA)
-    if (tasks.some(isActive) || (wf && wf.endedAt === undefined && wf.main.status === 'running')) $.ui.invalidate('ui.render')
+    if (wf && wf.endedAt === undefined && isEnded(wf.main)) await settleWorkflow($, await $.clock.now())
+    if (tasks.some(isActive) || (wf && wf.endedAt === undefined)) $.ui.invalidate('ui.render')
   } catch {
     // Nothing to redraw.
   }
@@ -857,6 +865,12 @@ export const register: Register = on => {
   })
 
   on('session.end', async ($, e, next) => {
+    try {
+      // The process may be about to exit: record the workflow as it stands rather than lose it.
+      if (e.reason !== 'clear') await settleWorkflow($, await $.clock.now(), { force: true })
+    } catch {
+      // Best effort inside the exit bound.
+    }
     if (e.reason === 'clear') {
       try {
         await resetSession($)
@@ -1147,7 +1161,9 @@ export const register: Register = on => {
         const cfg = await loadConfig($)
         const active = await read($, activeA)
         const helpers = await read($, helpersA)
-        const orchestrated = Boolean(active?.orchestrated) && e.parentAgentId === undefined
+        // A /route run keeps its plan across the follow-up turns that its helpers' notifications start.
+        const openRun = await read($, workflowA)
+        const orchestrated = Boolean(active?.orchestrated || (openRun?.orchestrated && openRun.endedAt === undefined)) && e.parentAgentId === undefined
         origin = orchestrated ? 'orchestrated' : 'claude'
         const adm = admit({ subagentType: e.subagentType, prompt: e.prompt, parentAgentId: e.parentAgentId, orchestrated }, helpers, cfg)
         if (!adm.ok) {

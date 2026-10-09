@@ -333,6 +333,8 @@ describe('a planned workflow: dependencies, the longest chain, learning from com
     expect((await json($)).workflow.progress).toMatchObject({ done: 4, total: 5 })
     // the main turn's synthesis is the fifth planned milestone
     await $.turn.complete({ turnId: 'wf1', answer: 'done', durationMs: 1, isAborted: false, reason: 'answer' })
+    expect((await json($)).workflow.ended).toBe(false) // nothing has moved for less than the settle period
+    await clock.advance(sec(10))
     const snap = await json($)
     expect(snap.workflow).toMatchObject({ ended: true, mainSession: 'finished', remaining: { kind: 'done' } })
     expect(snap.workflow.progress).toMatchObject({ done: 5, total: 5, fraction: 1 })
@@ -402,12 +404,64 @@ describe('a planned workflow: dependencies, the longest chain, learning from com
     snap = await json($)
     expect(snap.workflow.ended).toBe(false) // a helper is still alive
     await end($, 'agent-3', { answer: 'ok' })
+    await clock.advance(sec(10))
     snap = await json($)
     expect(snap.workflow.ended).toBe(true)
     const dropped = snap.tasks.filter((t: any) => t.status === 'canceled' && t.evidence === 'plan')
     expect(dropped.map((t: any) => t.role).sort()).toEqual(['builder', 'reviewer', 'scout'])
     expect(snap.workflow.scopeChanges.join()).toMatch(/planned builder was never started/)
     expect(snap.workflow.scopeChanges.join()).toMatch(/planned scout was never started/)
+  })
+
+  it('LIVE REGRESSION: helpers spawned in follow-up turns still claim the plan; pending nodes are not dropped while helpers run', async ($, on) => {
+    const w = world()
+    const clock = stub(on, w)
+    await boot($)
+    await startRun($, w, clock)
+    const s1 = await $.agent.spawn(spawn({ subagentType: 'routecraft:scout', prompt: 'OBJECTIVE: map' }))
+    const s2 = await $.agent.spawn(spawn({ subagentType: 'routecraft:scout', prompt: 'OBJECTIVE: risks' }))
+    w.agentList = [{ id: s1.agentId, status: 'running' }, { id: s2.agentId, status: 'running' }]
+    // the first main turn ends right after dispatching ("both scouts are running")
+    await $.turn.complete({ turnId: 'wf1', answer: 'dispatched', durationMs: 1, isAborted: false, reason: 'answer' })
+    let snap = await json($)
+    expect(snap.workflow.mainSession).toBe('turn ended; waiting on helpers')
+    expect(snap.workflow.ended).toBe(false)
+    expect(snap.workflow.progress).toMatchObject({ done: 0, total: 5 }) // synthesis is not done: the workflow is not over
+    expect(snap.tasks.filter((t: any) => t.status === 'pending').map((t: any) => t.role)).toEqual(['builder', 'reviewer'])
+    await end($, s1.agentId, { answer: OK })
+    await end($, s2.agentId, { answer: OK })
+    await clock.advance(sec(3))
+    expect((await json($)).workflow.ended).toBe(false) // still inside the quiet period: a notification may start the next turn
+    // the scouts' notifications start a follow-up turn; the model dispatches the builder in it
+    await $.turn.start({ text: '', turnId: 'wf2' })
+    const b = await $.agent.spawn(spawn({ subagentType: 'routecraft:builder', prompt: builderPrompt, description: 'fix' }))
+    snap = await json($)
+    const builder = snap.tasks.find((t: any) => t.id === b.agentId)
+    expect(builder).toMatchObject({ status: 'running' })
+    expect(snap.tasks.filter((t: any) => t.role === 'builder').length).toBe(1) // claimed n3, not an extra card
+    expect(snap.workflow.scopeChanges).toEqual([])
+    expect((await state($, 'helpers')).find((h: any) => h.id === b.agentId)).toMatchObject({ origin: 'orchestrated', nodeId: 'n3' })
+    await end($, b.agentId, { answer: OK })
+    await $.turn.complete({ turnId: 'wf2', answer: 'built', durationMs: 1, isAborted: false, reason: 'answer' })
+    await clock.advance(sec(10))
+    snap = await json($)
+    expect(snap.workflow.ended).toBe(true)
+    expect(snap.workflow.scopeChanges.join()).toMatch(/planned reviewer was never started/)
+    expect(snap.workflow.progress).toMatchObject({ done: 4, total: 5 }) // 3 tasks + synthesis; the reviewer never ran
+  })
+
+  it('a session ending records the workflow as it stands instead of losing it', async ($, on) => {
+    const w = world()
+    const clock = stub(on, w)
+    await boot($)
+    await startRun($, w, clock)
+    const s1 = await $.agent.spawn(spawn({ subagentType: 'routecraft:scout', prompt: 'OBJECTIVE: map' }))
+    w.agentList = [{ id: s1.agentId, status: 'running' }]
+    await $.turn.complete({ turnId: 'wf1', answer: 'dispatched', durationMs: 1, isAborted: false, reason: 'answer' })
+    await $.session.end({ reason: 'other', sessionId: 'sess-1', resume: { id: 'sess-1' } } as any)
+    const last = w.store.get('wf:last') as any
+    expect(last.orchestrated).toBe(true)
+    expect(last.tasks.map((t: any) => [t.role, t.status])).toEqual([['scout', 'running'], ['scout', 'canceled'], ['builder', 'canceled'], ['reviewer', 'canceled']])
   })
 
   it('interrupting the main turn leaves running helpers alone and ends the workflow only when they end', async ($, on) => {
@@ -419,10 +473,11 @@ describe('a planned workflow: dependencies, the longest chain, learning from com
     w.agentList = [{ id: a.agentId, status: 'running' }]
     await $.turn.complete({ turnId: 'wf1', answer: '', durationMs: 1, isAborted: true, reason: 'aborted' })
     let snap = await json($)
-    expect(snap.workflow.mainSession).toBe('canceled')
+    expect(snap.workflow.mainSession).toBe('canceled; helpers still running')
     expect(snap.workflow.ended).toBe(false)
     expect(snap.tasks.find((t: any) => t.id === a.agentId).status).toBe('running')
     await end($, a.agentId, { isAborted: true, reason: 'aborted' })
+    await clock.advance(sec(10))
     snap = await json($)
     expect(snap.workflow.ended).toBe(true)
     expect(snap.workflow.progress.done).toBe(0)

@@ -549,7 +549,8 @@ export function deriveCards(wf: RoutecraftWorkflow | null, tasks: readonly Route
         placed.add(cur.id)
         continue
       }
-      const dropped = isEnded(wf.main)
+      // Dropped only once the workflow itself is over: the main session resumes when helpers finish.
+      const dropped = wf.endedAt !== undefined
       const v: Card = {
         ...newTask({ agentId: `node:${node.id}`, name: `${node.role}: ${node.focus}`, type: `routecraft:${node.role}`, role: node.role, model: expectedModel(node.role), origin: 'orchestrated', now: wf.startedAt, nodeId: node.id, evidence: 'plan' }),
         status: dropped ? 'canceled' : 'pending',
@@ -569,7 +570,11 @@ export function deriveCards(wf: RoutecraftWorkflow | null, tasks: readonly Route
 }
 
 export function mainPhase(wf: RoutecraftWorkflow, tasks: readonly RoutecraftTask[]): string {
-  if (isEnded(wf.main)) return wf.main.status === 'completed' ? 'finished' : wf.main.status
+  if (isEnded(wf.main)) {
+    const waiting = wf.endedAt === undefined && (tasks.some(isActive) || wf.nodes.some(n => !taskForNode(n.id, tasks)))
+    if (wf.main.status === 'completed') return waiting ? 'turn ended; waiting on helpers' : 'finished'
+    return waiting ? `${wf.main.status}; helpers still running` : wf.main.status
+  }
   if (tasks.some(isActive)) return 'delegating to helpers'
   if (tasks.some(isEnded)) return 'synthesizing helper results'
   return wf.orchestrated ? 'starting the plan' : 'working'
@@ -620,7 +625,7 @@ export function countStatuses(cards: readonly Card[]): StatusCounts {
 export function workflowProgress(wf: RoutecraftWorkflow, cards: readonly Card[]): Progress {
   if (wf.orchestrated && wf.nodes.length > 0) {
     const planned = cards.filter(c => c.nodeId && wf.nodes.some(n => n.id === c.nodeId))
-    const done = planned.filter(isSuccess).length + (wf.main.status === 'completed' ? 1 : 0)
+    const done = planned.filter(isSuccess).length + (wf.endedAt !== undefined && wf.main.status === 'completed' ? 1 : 0)
     const total = wf.nodes.length + 1
     return {
       basis: 'planned-tasks',

@@ -22,9 +22,10 @@ const READ_ONLY = ['Edit', 'Write', 'NotebookEdit', 'Agent']
 
 /** How helpers feed the local progress dashboard. Facts only, never percentages or time estimates. */
 export const PROGRESS_NOTE =
-  'Progress: start by writing a short TodoWrite list of your concrete work units (3-6 items) and keep each status current as you finish them. ' +
-  'Optionally load the dashboard tool with ToolSearch (query "select:mcp__routecraft__progress") and call it to declare ordered milestones, mark one done, ' +
-  'or report waiting_on, blocked, retry or scope_change when they really happen. Report facts only: never percentages or time estimates. '
+  'Progress reporting (brief, required): your first action is to call mcp__routecraft__progress with "milestones" set to your 2-4 ordered milestones; ' +
+  'call it again with "done" each time you finish one. If the tool is not in your tool list, load it first with ToolSearch (query "select:mcp__routecraft__progress"). ' +
+  'Use waiting_on, blocked, retry or scope_change only when they really happen. If you also keep a TodoWrite or task list, keep it current. ' +
+  'Report facts only: never percentages or time estimates. '
 
 export type HelperSpec = {
   name: HelperRole
