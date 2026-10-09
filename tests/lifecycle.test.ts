@@ -413,6 +413,24 @@ describe('a planned workflow: dependencies, the longest chain, learning from com
     expect(snap.workflow.scopeChanges.join()).toMatch(/planned scout was never started/)
   })
 
+  it('LIVE REGRESSION: two helpers spawned at the same instant claim two different plan nodes', async ($, on) => {
+    const w = world()
+    const clock = stub(on, w)
+    await boot($)
+    await startRun($, w, clock)
+    const [a, b] = await Promise.all([
+      $.agent.spawn(spawn({ subagentType: 'routecraft:scout', prompt: 'OBJECTIVE: reads math.js', description: 'one' })),
+      $.agent.spawn(spawn({ subagentType: 'routecraft:scout', prompt: 'OBJECTIVE: reads math.test.js', description: 'two' })),
+    ])
+    const helpers = await state($, 'helpers')
+    expect(helpers.map((h: any) => h.nodeId).sort()).toEqual(['n1', 'n2'])
+    const snap = await json($)
+    expect(snap.workflow.counts).toMatchObject({ running: 2, pending: 2 }) // builder and reviewer still pending, no phantom third scout
+    expect(snap.tasks.filter((t: any) => t.role === 'scout').length).toBe(2)
+    expect(snap.workflow.scopeChanges).toEqual([])
+    expect(a.agentId).not.toBe(b.agentId)
+  })
+
   it('LIVE REGRESSION: helpers spawned in follow-up turns still claim the plan; pending nodes are not dropped while helpers run', async ($, on) => {
     const w = world()
     const clock = stub(on, w)

@@ -18,6 +18,7 @@ import {
   fmtDur,
   fmtRange,
   isActive,
+  mainCard,
   newTask,
   newWorkflow,
   noteActivity,
@@ -335,6 +336,18 @@ describe('plans, dependencies and workflow progress', () => {
     const failed = applyTurnEnd(mk({ id: 's1', agentId: 's1', nodeId: 'n1' }), { turnId: 'a', reason: 'error', isAborted: false, answer: '' }, T0 + 5, 'turn.complete')
     const partial = applyTurnEnd(mk({ id: 's2', agentId: 's2', nodeId: 'n2' }), { turnId: 'b', reason: 'answer', isAborted: false, answer: OK.replace('done"', 'partial"') }, T0 + 5, 'turn.complete')
     expect(workflowProgress(wf, deriveCards(wf, [failed, partial], () => 'sonnet')).done).toBe(0)
+  })
+
+  test('LIVE REGRESSION: between turns the main card is waiting with no bar, not "ended" with a full one', () => {
+    const wf = wfWith(PLAN)
+    const turnOver = { ...wf, main: applyTurnEnd(wf.main, { turnId: 'm1', reason: 'answer', isAborted: false, answer: '' }, T0 + 5, 'turn.complete') }
+    const tasks = [mk({ id: 's1', agentId: 's1', nodeId: 'n1' })]
+    const waiting = mainCard(turnOver, tasks)
+    expect(waiting.status).toBe('waiting')
+    expect(progressOf(waiting).fraction).toBeNull()
+    // once the workflow is over it is simply finished
+    expect(mainCard(endMain(wfWith([])), []).status).toBe('completed')
+    expect(mainCard(endMain(wfWith(PLAN)), []).status).toBe('completed')
   })
 
   test('with no plan the workflow says completion unknown', () => {

@@ -43,6 +43,7 @@ import {
   fmtRange,
   isActive,
   isEnded,
+  mainCard,
   mainPhase,
   markReloaded,
   newTask,
@@ -489,29 +490,33 @@ async function trackSpawn(
   const active = await read($, activeA)
   const wf = await ensureWorkflow($, now, active?.taskCategory ?? 'uncertain', active?.turnId ?? null)
   const hr = helperRoleOf(a.subagentType)
-  const tasks = await read($, helpersA)
-  const claim = a.origin === 'orchestrated' && a.parentAgentId === undefined ? claimNode(wf, tasks, hr ?? a.role) : undefined
-  const fresh = newTask({
-    agentId: a.agentId,
-    name: a.description,
-    type: a.subagentType,
-    role: hr ?? a.role,
-    model: a.model,
-    origin: a.origin,
-    now,
-    owns: a.owns,
-    ...(claim ? { nodeId: claim.nodeId, attempt: claim.attempt } : {}),
-  })
-  const retried = claim && claim.attempt > 1 ? { ...fresh, retries: [`attempt ${claim.attempt} after the previous one did not succeed`] } : fresh
+  const wantsNode = a.origin === 'orchestrated' && a.parentAgentId === undefined
+  // The claim is computed inside the versioned update, against the latest list: two helpers
+  // spawned at the same instant must take two different plan nodes.
+  let claimed: ReturnType<typeof claimNode>
   await mutateTasks($, list => {
+    const others = list.filter(t => t.agentId !== a.agentId)
+    const claim = wantsNode ? claimNode(wf, others, hr ?? a.role) : undefined
+    claimed = claim
+    const fresh = newTask({
+      agentId: a.agentId,
+      name: a.description,
+      type: a.subagentType,
+      role: hr ?? a.role,
+      model: a.model,
+      origin: a.origin,
+      now,
+      owns: a.owns,
+      ...(claim ? { nodeId: claim.nodeId, attempt: claim.attempt } : {}),
+    })
+    const retried = claim && claim.attempt > 1 ? { ...fresh, retries: [`attempt ${claim.attempt} after the previous one did not succeed`] } : fresh
     const existing = list.find(t => t.agentId === a.agentId)
     const merged: RoutecraftTask = existing
       ? { ...existing, name: retried.name, role: retried.role, model: retried.model, origin: retried.origin, owns: retried.owns, ...(retried.nodeId ? { nodeId: retried.nodeId, attempt: retried.attempt, retries: retried.retries } : {}) }
       : retried
-    const others = list.filter(t => t.agentId !== a.agentId).map(t => (claim?.supersedes === t.id ? { ...t, supersededBy: a.agentId } : t))
-    return pruneTasks([...others, merged])
+    return pruneTasks([...others.map(t => (claim?.supersedes === t.id ? { ...t, supersededBy: a.agentId } : t)), merged])
   })
-  if (wf.orchestrated && a.origin === 'orchestrated' && a.parentAgentId === undefined && !claim) {
+  if (wf.orchestrated && wantsNode && !claimed) {
     await update($, workflowA, cur => (cur ? addWorkflowScope(cur, `unplanned ${hr ?? a.role} added`) : cur))
   }
 }
@@ -1334,8 +1339,7 @@ export const register: Register = on => {
     const sum = wf ? workflowSummary(wf, derived, path, now) : null
     const barW = cols < 50 ? 8 : 16
     const colorOf = (t: string) => (t === 'ok' ? 'success' : t === 'active' ? 'claude' : t === 'warn' ? 'warning' : t === 'error' ? 'error' : 'inactive')
-    const mainCard: Card[] = wf ? [{ ...wf.main, name: wf.title, phase: mainPhase(wf, helpers) } as Card] : []
-    const allCards: Card[] = [...mainCard, ...derived]
+    const allCards: Card[] = [...(wf ? [mainCard(wf, helpers)] : []), ...derived]
     const shown = pending ?? active
     const section = (title: string) => (
       <Text bold color="claude">

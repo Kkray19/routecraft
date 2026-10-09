@@ -16,7 +16,7 @@ import type { RouterConfig } from './config'
 import type { Decision } from './policy'
 import type { SkillMatch } from './skills'
 import type { RunPlan } from './orchestrate'
-import { bar, cardView, criticalPath, deriveCards, isActive, mainPhase, progressOf, workflowSummary } from './progress'
+import { bar, cardView, criticalPath, deriveCards, isActive, mainCard, mainPhase, progressOf, workflowSummary } from './progress'
 import type { Card } from './progress'
 import { fmtTokens, fmtUsage } from './usage'
 
@@ -68,10 +68,11 @@ export function progressText(args: {
     out.push(`  ${sum.lines[0]}`)
     out.push(`  ${bar(sum.progress.fraction, w)} ${sum.progress.label}${sum.progress.note ? ` (${sum.progress.note})` : ''}`)
     out.push(...sum.lines.slice(2).map(l => `  ${l}`))
-    const main = cardView({ ...wf.main, name: wf.title, phase: mainPhase(wf, tasks) } as Card, now, path)
+    const mc = mainCard(wf, tasks)
+    const main = cardView(mc, now, path)
     out.push('', `  ${main.glyph} main session · ${wf.title} · ${mainPhase(wf, tasks)}`)
     out.push(`      ${main.timing}`)
-    if (wf.main.units) out.push(`      ${bar(progressOf(wf.main).fraction, w)} ${progressOf(wf.main).label}`)
+    out.push(`      ${bar(main.progress.fraction, w)} ${main.progress.label}${main.progress.note ? ` (${main.progress.note})` : ''}`)
   }
   if (cards.length === 0) out.push('', '  no helper agents observed')
   for (const c of cards) {

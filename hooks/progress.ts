@@ -581,6 +581,20 @@ export function mainPhase(wf: RoutecraftWorkflow, tasks: readonly RoutecraftTask
   return wf.orchestrated ? 'starting the plan' : 'working'
 }
 
+/**
+ * The main session's card. Between its turns, while helpers still run or planned tasks remain,
+ * it is waiting rather than finished: a full bar there would overstate completion.
+ */
+export function mainCard(wf: RoutecraftWorkflow, tasks: readonly RoutecraftTask[]): Card {
+  const phase = mainPhase(wf, tasks)
+  const open = wf.endedAt === undefined && isEnded(wf.main) && wf.main.status === 'completed' && (tasks.some(isActive) || wf.nodes.some(n => !taskForNode(n.id, tasks)))
+  const base: Card = { ...wf.main, name: wf.title, phase }
+  if (!open) return base
+  const out: Card = { ...base, status: 'waiting', note: 'turn ended; waiting for helpers before it can synthesize' }
+  delete out.endedAt
+  return out
+}
+
 // ------------------------------------------------------------------ progress
 
 export type Progress = {
