@@ -894,12 +894,13 @@ export type CardView = {
 }
 
 /** Short basis labels for narrow panels: what the number counts, and whether it was measured or planned. */
-export function shortProgress(p: Progress): string {
+export function shortProgress(p: Progress, ended = false): string {
+  const early = ended && p.total > 0 && p.done < p.total ? ', ended early' : ''
   switch (p.basis) {
     case 'work-units':
-      return `${p.done}/${p.total} units, measured${p.note ? ' (scope changed)' : ''}`
+      return `${p.done}/${p.total} units, measured${p.note ? ' (scope changed)' : ''}${early}`
     case 'milestones':
-      return `${p.done}/${p.total} milestones, planned${p.note ? ' (scope changed)' : ''}`
+      return `${p.done}/${p.total} milestones, planned${p.note ? ' (scope changed)' : ''}${early}`
     case 'planned-tasks':
       return `${p.done}/${p.total} planned milestones`
     case 'terminal':
@@ -907,6 +908,12 @@ export function shortProgress(p: Progress): string {
     default:
       return p.label === 'not started' ? 'not started' : 'completion unknown'
   }
+}
+
+/** Display order for a narrow panel: the main session, then what is alive, then what is waiting to start, then what is over. */
+export function displayOrder(cards: readonly Card[]): Card[] {
+  const rank = (c: Card) => (c.type === 'main session' ? 0 : isActive(c) || c.status === 'unknown' ? 1 : c.status === 'pending' ? 2 : 3)
+  return cards.map((c, i) => ({ c, i })).sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i).map(x => x.c)
 }
 
 export function shortEta(eta: Eta): string {

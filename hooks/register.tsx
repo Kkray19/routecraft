@@ -38,6 +38,7 @@ import {
   clean,
   criticalPath,
   deriveCards,
+  displayOrder,
   firstSight,
   fmtDur,
   fmtRange,
@@ -1339,7 +1340,7 @@ export const register: Register = on => {
     const sum = wf ? workflowSummary(wf, derived, path, now) : null
     const barW = cols < 50 ? 8 : 16
     const colorOf = (t: string) => (t === 'ok' ? 'success' : t === 'active' ? 'claude' : t === 'warn' ? 'warning' : t === 'error' ? 'error' : 'inactive')
-    const allCards: Card[] = [...(wf ? [mainCard(wf, helpers)] : []), ...derived]
+    const allCards: Card[] = displayOrder([...(wf ? [mainCard(wf, helpers)] : []), ...derived])
     const shown = pending ?? active
     const section = (title: string) => (
       <Text bold color="claude">
@@ -1360,6 +1361,7 @@ export const register: Register = on => {
             <Text dimColor wrap="wrap">{sum.progress.fraction === null ? sum.progress.label : sum.progress.basis === 'planned-tasks' ? 'basis: planned helper tasks + synthesis; not time-weighted' : sum.progress.label}</Text>
             <Text wrap="wrap">{`tasks: ${(sum.lines[2] ?? '').replace(/^tasks: /, '')}`}</Text>
             <Text wrap="wrap">{`left (helpers only): ${shortEta(path.overall) || 'done'}${path.chain.length ? ` · chain ${path.chain.join('→')}` : ''}`}</Text>
+            {path.overall.kind === 'none' ? <Text dimColor wrap="wrap">{`why: ${path.overall.detail}`}</Text> : null}
             {wf && (wf.scopeChanges.length > 0 || wf.retries.length > 0) ? <Text color="warning" wrap="wrap">{`scope: ${wf.scopeChanges.join(' | ') || 'none'} · retries: ${wf.retries.join(' | ') || 'none'}`}</Text> : null}
           </Box>
         ) : (
@@ -1378,7 +1380,7 @@ export const register: Register = on => {
                 <Button key={`rc-card-${card.id}`} label={open ? '▾' : '▸'} plain onPress={() => void toggleCard($, card.id)} />
                 <Text color={colorOf(v.tone)} wrap="truncate-end">{`${v.glyph} ${card.role} · ${shortModel(card.model)} · ${card.status}${card.status === 'completed' && card.outcome && card.outcome !== 'done' ? ` (${card.outcome})` : ''}${card.phase && !isEndedCard ? ` · ${card.phase}` : ''}`}</Text>
               </Box>
-              <Text dimColor wrap="truncate-end">{`  ${bar(v.progress.fraction, barW)} ${shortProgress(v.progress)}${dur}${since}`}</Text>
+              <Text dimColor wrap="truncate-end">{`  ${bar(v.progress.fraction, barW)} ${shortProgress(v.progress, isEndedCard)}${dur}${since}`}</Text>
               {left ? <Text dimColor wrap="truncate-end">{`  left: ${left}`}</Text> : null}
               {open ? <Text wrap="wrap">{`  ${v.head}`}</Text> : null}
               {open ? v.timing ? <Text dimColor wrap="wrap">{`  ${v.timing}`}</Text> : null : null}

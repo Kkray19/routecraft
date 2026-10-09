@@ -13,6 +13,8 @@ import {
   clean,
   cardView,
   criticalPath,
+  displayOrder,
+  shortProgress,
   deriveCards,
   firstSight,
   fmtDur,
@@ -476,6 +478,24 @@ describe('remaining-time estimates: only from comparable completed runs', () => 
     expect(v.eta).toMatch(/insufficient data/)
     expect(v.timing).toMatch(/elapsed 5s/)
     expect(v.timing).toMatch(/last activity 2s ago \(tool Read\)/)
+  })
+})
+
+describe('narrow-panel presentation', () => {
+  test('live cards are shown before waiting and finished ones, main first', () => {
+    const wf = wfWith(PLAN)
+    const done = applyTurnEnd(mk({ id: 's1', agentId: 's1', nodeId: 'n1' }), { turnId: 'a', reason: 'answer', isAborted: false, answer: OK }, T0 + 5, 'turn.complete')
+    const live = mk({ id: 's2', agentId: 's2', nodeId: 'n2' })
+    const cards = [mainCard(wf, [done, live]), ...deriveCards(wf, [done, live], () => 'sonnet')]
+    // main, then the live helper, then the two waiting plan nodes, then the finished helper
+    expect(displayOrder(cards).map(c => `${c.type === 'main session' ? 'main' : c.role}:${c.status}`)).toEqual(['main:running', 'scout:running', 'builder:pending', 'reviewer:pending', 'scout:completed'])
+    expect(displayOrder(cards)[0]?.type).toBe('main session')
+  })
+
+  test('a finished card whose counted items are unfinished says so instead of implying all done', () => {
+    const t = applyTurnEnd(applyReport(mk(), { milestones: ['a', 'b', 'c'], done: 'a' }, T0).task, { turnId: 'x', reason: 'answer', isAborted: false, answer: 'x' }, T0 + 9, 'turn.complete')
+    expect(shortProgress(progressOf(t), true)).toBe('1/3 milestones, planned, ended early')
+    expect(shortProgress(progressOf(t), false)).toBe('1/3 milestones, planned')
   })
 })
 
