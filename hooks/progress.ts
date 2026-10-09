@@ -304,14 +304,15 @@ export function applyReport(t: RoutecraftTask, r: Report, now: number): { task: 
     const existing = out.milestones.find(m => m.name === doneName)
     if (existing?.doneAt !== undefined) {
       ack.push(`milestone "${doneName}" was already recorded`)
+    } else if (!existing && out.milestonesDeclared) {
+      // A name that matches nothing declared is a slip, not a change of scope: say so and record nothing.
+      ack.push(`milestone "${doneName}" is not one you declared (${out.milestones.map(m => m.name).join(', ')}); use one of those names, or declare the milestones again if the plan changed`)
     } else {
       const ms = Math.max(0, now - out.milestoneSince)
       const milestones = existing
         ? out.milestones.map(m => (m.name === doneName ? { ...m, doneAt: now } : m))
         : [...out.milestones, { name: doneName, doneAt: now }].slice(0, 12)
-      let scopeChanges = out.scopeChanges
-      if (!existing && out.milestonesDeclared) scopeChanges = pushBounded(scopeChanges, `milestone added: ${doneName}`, MAX_NOTES)
-      out = { ...out, milestones, scopeChanges, milestoneSince: now, milestoneDurations: pushBounded(out.milestoneDurations, { name: doneName, ms }, 12) }
+      out = { ...out, milestones, milestoneSince: now, milestoneDurations: pushBounded(out.milestoneDurations, { name: doneName, ms }, 12) }
       ack.push(`milestone "${doneName}" done`)
     }
   }

@@ -255,5 +255,5 @@ export const HELP = (c: string) =>
     `/${c} model auto|<alias or id> — set or release a manual lock`,
     `/${c} skills — installed inventory · /${c} refresh [--probe] — rescan (probe makes one tiny request per role)`,
     `/${c} run <task> — run through routing with bounded delegation`,
-    `/${c} progress [json|last] — workflow and agent progress, evidence-based; /${c} history [--all] · /${c} reset [--all] · /${c} pane`,
+    `/${c} progress [json|last|samples] — workflow and agent progress, evidence-based; /${c} history [--all] · /${c} reset [--all] · /${c} pane`,
   ].join('\n')

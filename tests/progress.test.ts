@@ -201,6 +201,16 @@ describe('agent progress reports', () => {
     expect(progressOf(t).label).toMatch(/planned milestones/)
   })
 
+  test('LIVE REGRESSION: a done that names no declared milestone is rejected with feedback and is not a scope change', () => {
+    let t = applyReport(mk(), { milestones: ['Read math.js', 'Explain add()'] }, T0 + 1000).task
+    const bad = applyReport(t, { done: '["Read math.js", "Explain add()"]' }, T0 + 2000)
+    expect(bad.ack).toMatch(/not one you declared/)
+    expect(bad.task.milestones.map(m => m.name)).toEqual(['Read math.js', 'Explain add()'])
+    expect(bad.task.scopeChanges).toEqual([])
+    t = applyReport(bad.task, { done: 'Read math.js' }, T0 + 3000).task
+    expect(progressOf(t)).toMatchObject({ done: 1, total: 2 })
+  })
+
   test('an undeclared milestone list is not a percentage', () => {
     const t = applyReport(mk(), { done: 'step one' }, T0 + 1000).task
     expect(t.milestonesDeclared).toBe(false)

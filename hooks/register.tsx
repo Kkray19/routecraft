@@ -369,7 +369,7 @@ async function releaseLock($: $) {
 }
 
 async function openPane($: $) {
-  await $.ui.open({ id: PANE, title: 'RouteCraft' })
+  await $.ui.open({ id: PANE, title: 'RouteCraft', rows: 28 })
 }
 
 // ---------------------------------------------------------------- progress tracking
@@ -758,6 +758,12 @@ async function runCommand($: $, args: string): Promise<string> {
       if (arg === 'last') {
         const last = await $.store.get('wf:last')
         return last ? `Last finished workflow (stored: roles, models, statuses and durations only):\n${JSON.stringify(last, null, 2)}` : 'No finished workflow has been stored yet.'
+      }
+      if (arg === 'samples') {
+        const perf = await read($, perfA)
+        const keys = Object.keys(perf.samples)
+        if (keys.length === 0) return 'No comparable completed runs are stored yet, so no remaining-time estimate can be made. A run counts once it completes with outcome done (or ends without a report) and its scope did not change.'
+        return ['Comparable completed runs (active time, this machine only; an estimate needs at least 3):', ...keys.map(k => `  ${k.split('|').length === 3 ? `${k.split('|')[0]} on ${k.split('|')[1]} · phase ${k.split('|')[2]}` : k.replace('|', ' on ')}: n=${perf.samples[k]!.length} · ${perf.samples[k]!.map(ms => fmtDur(ms)).join(', ')}`)].join('\n')
       }
       const now = await $.clock.now()
       await reconcileTasks($)
