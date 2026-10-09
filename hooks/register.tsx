@@ -1400,7 +1400,7 @@ export const register: Register = on => {
           <Button key="rc-reset" label="Reset session" onPress={() => void resetSession($)} />
         </Box>
         {section(pending ? 'Proposed route (next turn)' : 'Route')}
-        <Text wrap="wrap">{cut(`${routeLabel(shown)} · ${shown ? `${shown.category} · conf ${shown.confidence.toFixed(2)}` : ''}`)}</Text>
+        <Text wrap="wrap">{cut(`${routeLabel(shown)}${shown ? ` · ${shown.category} · conf ${shown.confidence.toFixed(2)}` : ''}`)}</Text>
         {(shown?.explain ?? []).map((x, i) => (
           <Text key={`rc-why-${i}`} dimColor wrap="wrap">
             · {x}
