@@ -4,6 +4,8 @@ import type {
   RoutecraftActive,
   RoutecraftHelper,
   RoutecraftLock,
+  RoutecraftPerf,
+  RoutecraftWorkflow,
   RoutecraftMode,
   RoutecraftModelStatus,
   RoutecraftRecord,
@@ -14,6 +16,8 @@ import type { RouterConfig } from './config'
 import type { Decision } from './policy'
 import type { SkillMatch } from './skills'
 import type { RunPlan } from './orchestrate'
+import { bar, cardView, criticalPath, deriveCards, isActive, mainPhase, progressOf, workflowSummary } from './progress'
+import type { Card } from './progress'
 import { fmtTokens, fmtUsage } from './usage'
 
 export function routeLabel(a: RoutecraftActive | null): string {
@@ -44,13 +48,101 @@ export function modelsTable(models: readonly RoutecraftModelStatus[], cfg: Route
   })
 }
 
-export function helpersLines(helpers: readonly RoutecraftHelper[], now: number): string[] {
-  if (helpers.length === 0) return ['  none']
-  return helpers.map(h => {
-    const secs = Math.round(((h.endedAt ?? now) - h.startedAt) / 1000)
-    const res = h.result ? ` · result ${h.result.status}${h.result.changedFiles.length ? ` · ${h.result.changedFiles.length} files` : ''}${h.result.unresolved.length ? ` · ${h.result.unresolved.length} unresolved` : ''}` : ''
-    return `  ${h.status.padEnd(8)} ${h.type} (${h.origin === 'orchestrated' ? 'via /route run' : 'Claude-requested'}) · ${h.model} · ${secs}s${res} · ${h.description.slice(0, 50)}`
-  })
+/** Everything the Progress dashboard shows, as plain text (the fallback on surfaces without Mod UI). */
+export function progressText(args: {
+  workflow: RoutecraftWorkflow | null
+  tasks: readonly RoutecraftHelper[]
+  perf: RoutecraftPerf
+  now: number
+  expectedModel: (role: string) => string
+  barWidth?: number
+}): string[] {
+  const { workflow: wf, tasks, perf, now } = args
+  const w = args.barWidth ?? 16
+  if (!wf && tasks.length === 0) return ['  no workflow or agents observed in this session yet']
+  const cards = deriveCards(wf, tasks, args.expectedModel)
+  const path = criticalPath(cards, perf, now)
+  const out: string[] = []
+  if (wf) {
+    const sum = workflowSummary(wf, cards, path, now)
+    out.push(`  ${sum.lines[0]}`)
+    out.push(`  ${bar(sum.progress.fraction, w)} ${sum.progress.label}${sum.progress.note ? ` (${sum.progress.note})` : ''}`)
+    out.push(...sum.lines.slice(2).map(l => `  ${l}`))
+    const main = cardView({ ...wf.main, name: wf.title, phase: mainPhase(wf, tasks) } as Card, now, path)
+    out.push('', `  ${main.glyph} main session · ${wf.title} · ${mainPhase(wf, tasks)}`)
+    out.push(`      ${main.timing}`)
+    if (wf.main.units) out.push(`      ${bar(progressOf(wf.main).fraction, w)} ${progressOf(wf.main).label}`)
+  }
+  if (cards.length === 0) out.push('', '  no helper agents observed')
+  for (const c of cards) {
+    const v = cardView(c, now, path)
+    out.push('', `  ${v.glyph} ${v.head}`, `      ${v.timing}`, `      ${bar(v.progress.fraction, w)} ${v.progress.label}${v.progress.note ? ` (${v.progress.note})` : ''}`)
+    for (const d of v.details) out.push(`      · ${d}`)
+  }
+  return out
+}
+
+/** The same dashboard as structured data: what a script, a test or a screenshot-free check can read. */
+export function progressSnapshot(args: {
+  workflow: RoutecraftWorkflow | null
+  tasks: readonly RoutecraftHelper[]
+  perf: RoutecraftPerf
+  now: number
+  expectedModel: (role: string) => string
+}) {
+  const { workflow: wf, tasks, perf, now } = args
+  const cards = deriveCards(wf, tasks, args.expectedModel)
+  const path = criticalPath(cards, perf, now)
+  const sum = wf ? workflowSummary(wf, cards, path, now) : null
+  return {
+    workflow: wf && sum
+      ? {
+          title: wf.title,
+          orchestrated: wf.orchestrated,
+          mainSession: mainPhase(wf, tasks),
+          elapsedMs: (wf.endedAt ?? now) - wf.startedAt,
+          ended: wf.endedAt !== undefined,
+          progress: { basis: sum.progress.basis, done: sum.progress.done, total: sum.progress.total, fraction: sum.progress.fraction, label: sum.progress.label },
+          counts: sum.counts,
+          remaining: path.overall,
+          longestChain: path.chain,
+          scopeChanges: wf.scopeChanges,
+          retries: wf.retries,
+        }
+      : null,
+    tasks: cards.map(c => {
+      const v = cardView(c, now, path)
+      return {
+        id: c.id,
+        role: c.role,
+        name: c.name,
+        model: c.model,
+        status: c.status,
+        evidence: c.evidence,
+        phase: c.phase ?? null,
+        elapsedMs: c.status === 'pending' ? null : (c.endedAt ?? now) - c.startedAt,
+        sinceActivityMs: c.lastActivityAt === undefined ? null : now - c.lastActivityAt,
+        progress: { basis: v.progress.basis, done: v.progress.done, total: v.progress.total, fraction: v.progress.fraction, label: v.progress.label },
+        remaining: path.perCard[c.id] ?? null,
+        milestones: c.milestones.map(m => ({ name: m.name, done: m.doneAt !== undefined })),
+        units: c.units ?? null,
+        dependsOn: c.deps ?? [],
+        waitingOn: c.waitingOn ?? null,
+        blocked: c.blockedReason ?? null,
+        attempt: c.attempt,
+        retries: c.retries,
+        scopeChanges: c.scopeChanges,
+        outcome: c.outcome ?? null,
+      }
+    }),
+  }
+}
+
+export function helpersSummary(tasks: readonly RoutecraftHelper[], max: number): string {
+  const live = tasks.filter(isActive).length
+  const bad = tasks.filter(t => t.status === 'failed' || t.status === 'canceled' || (t.status === 'blocked' && t.endedAt !== undefined)).length
+  const unknown = tasks.filter(t => t.status === 'unknown').length
+  return `${live}/${max} active${bad ? ` · ${bad} not ok` : ''}${unknown ? ` · ${unknown} unknown` : ''}`
 }
 
 export function usageLines(u: RoutecraftUsageView | null): string[] {
@@ -80,6 +172,9 @@ export function statusText(args: {
   lock: RoutecraftLock | null
   models: readonly RoutecraftModelStatus[]
   helpers: readonly RoutecraftHelper[]
+  workflow?: RoutecraftWorkflow | null
+  perf?: RoutecraftPerf
+  expectedModel?: (role: string) => string
   usage: RoutecraftUsageView | null
   registry: RoutecraftRegistry | null
   sessionModel: string
@@ -101,7 +196,10 @@ export function statusText(args: {
   }
   if (args.pending) lines.push(`Proposed for the next turn: ${args.pending.model ?? 'current model'} (${args.pending.category})`)
   lines.push('Model roles:', ...modelsTable(args.models, args.cfg))
-  lines.push(`Helpers (max ${args.cfg.maxHelpers} at once, nesting ${args.cfg.allowNested ? 'on' : 'off'}):`, ...helpersLines(args.helpers, args.now))
+  lines.push(
+    `Progress (helpers ${helpersSummary(args.helpers, args.cfg.maxHelpers)}, nesting ${args.cfg.allowNested ? 'on' : 'off'}; /${args.command} progress for the full dashboard):`,
+    ...progressText({ workflow: args.workflow ?? null, tasks: args.helpers, perf: args.perf ?? { v: 1, samples: {} }, now: args.now, expectedModel: args.expectedModel ?? (() => 'sonnet') }).slice(0, 14),
+  )
   lines.push('Usage:', ...usageLines(args.usage))
   lines.push(`Skills inventory: ${args.registry ? `${args.registry.enabled.length} enabled commands/skills, ${args.registry.disabledPlugins.length} disabled plugins` : 'not scanned'} (/${args.command} skills)`)
   return lines.join('\n')
@@ -157,5 +255,5 @@ export const HELP = (c: string) =>
     `/${c} model auto|<alias or id> — set or release a manual lock`,
     `/${c} skills — installed inventory · /${c} refresh [--probe] — rescan (probe makes one tiny request per role)`,
     `/${c} run <task> — run through routing with bounded delegation`,
-    `/${c} history [--all] · /${c} reset [--all] · /${c} pane`,
+    `/${c} progress [json|last] — workflow and agent progress, evidence-based; /${c} history [--all] · /${c} reset [--all] · /${c} pane`,
   ].join('\n')

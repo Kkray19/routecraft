@@ -1,9 +1,14 @@
-// Bounded delegation: the specialist roles, the handoff contract, which
-// spawns are admitted, and how a helper's end becomes a status. Pure.
+// Bounded delegation: the specialist roles, the handoff contract, the plan with
+// its dependencies, and which spawns are admitted. Pure. How a helper's end
+// becomes a status lives in progress.ts.
 
-import type { RoutecraftCategory, RoutecraftHelper, RoutecraftRole, RoutecraftSkillPick } from '../types'
+import type { RoutecraftCategory, RoutecraftHelper, RoutecraftPlanNode, RoutecraftRole, RoutecraftSkillPick } from '../types'
 import type { RouterConfig } from './config'
 import { classify } from './policy'
+import { isActive } from './progress'
+
+export { parseResult } from './progress'
+export type { HelperOutcome } from './progress'
 
 export type HelperRole = 'scout' | 'builder' | 'reviewer' | 'verifier'
 export const HELPER_ROLES: readonly HelperRole[] = ['scout', 'builder', 'reviewer', 'verifier']
@@ -14,6 +19,12 @@ const RESULT_CONTRACT =
   'Report real outcomes only: a check you did not run is "not-run", and anything incomplete is "partial", "blocked" or "failed", never "done".'
 
 const READ_ONLY = ['Edit', 'Write', 'NotebookEdit', 'Agent']
+
+/** How helpers feed the local progress dashboard. Facts only, never percentages or time estimates. */
+export const PROGRESS_NOTE =
+  'Progress: start by writing a short TodoWrite list of your concrete work units (3-6 items) and keep each status current as you finish them. ' +
+  'Optionally load the dashboard tool with ToolSearch (query "select:mcp__routecraft__progress") and call it to declare ordered milestones, mark one done, ' +
+  'or report waiting_on, blocked, retry or scope_change when they really happen. Report facts only: never percentages or time estimates. '
 
 export type HelperSpec = {
   name: HelperRole
@@ -32,7 +43,7 @@ export const HELPERS: Record<HelperRole, HelperSpec> = {
     prompt:
       'You are RouteCraft Scout, a read-only investigator. Answer the OBJECTIVE with evidence: cite file paths with line numbers, ' +
       'quote only the lines that matter, and separate facts from inferences. Do not edit files, do not run commands that change state ' +
-      '(no installs, writes, commits, or network side effects), and do not start other agents. ' + RESULT_CONTRACT,
+      '(no installs, writes, commits, or network side effects), and do not start other agents. ' + PROGRESS_NOTE + RESULT_CONTRACT,
     disallowedTools: READ_ONLY,
     baseRole: 'light',
     maxTurns: 25,
@@ -43,7 +54,7 @@ export const HELPERS: Record<HelperRole, HelperSpec> = {
     prompt:
       'You are RouteCraft Builder. Implement exactly the OBJECTIVE. Edit only the OWNED FILES (and new files under the owned paths); ' +
       'if the change needs other files, stop and report it as unresolved instead of editing them. Run the checks listed in ACCEPTANCE ' +
-      'when you can and report their real outcomes. Do not commit, push, publish, or start other agents. ' + RESULT_CONTRACT,
+      'when you can and report their real outcomes. Do not commit, push, publish, or start other agents. ' + PROGRESS_NOTE + RESULT_CONTRACT,
     disallowedTools: ['Agent'],
     baseRole: 'engineering',
     maxTurns: 40,
@@ -54,7 +65,7 @@ export const HELPERS: Record<HelperRole, HelperSpec> = {
     prompt:
       'You are RouteCraft Reviewer, read-only. Review the diff or contract named in the OBJECTIVE. Report findings ordered by severity, ' +
       'each with file:line, the failure it causes, and a concrete fix. Do not edit files or start other agents; say so when you find nothing. ' +
-      RESULT_CONTRACT,
+      PROGRESS_NOTE + RESULT_CONTRACT,
     disallowedTools: READ_ONLY,
     baseRole: 'engineering',
     maxTurns: 20,
@@ -64,7 +75,7 @@ export const HELPERS: Record<HelperRole, HelperSpec> = {
     description: 'RouteCraft Verifier: runs the relevant checks and reports real outcomes, without cleanup or publishing.',
     prompt:
       'You are RouteCraft Verifier. Run the checks named in ACCEPTANCE (tests, type checks, linters) and report each real outcome. ' +
-      'Do not fix, reformat, clean up, commit, push, or publish anything, and do not start other agents. ' + RESULT_CONTRACT,
+      'Do not fix, reformat, clean up, commit, push, or publish anything, and do not start other agents. ' + PROGRESS_NOTE + RESULT_CONTRACT,
     disallowedTools: ['Edit', 'Write', 'NotebookEdit', 'Agent'],
     baseRole: 'light',
     maxTurns: 20,
@@ -83,7 +94,12 @@ export function helperModelRole(role: HelperRole, category: RoutecraftCategory):
   return HELPERS[role].baseRole === 'light' && role === 'scout' ? 'light' : 'engineering'
 }
 
-export type RunPlan = { steps: string[]; helpers: { role: HelperRole; parallel: boolean; focus: string }[] }
+export type RunPlan = { steps: string[]; helpers: { role: HelperRole; parallel: boolean; focus: string }[]; nodes: RoutecraftPlanNode[] }
+
+/** Plan nodes with dependencies: a parallel helper starts at once, a sequential one waits for everything planned before it. */
+export function planNodes(helpers: RunPlan['helpers']): RoutecraftPlanNode[] {
+  return helpers.map((h, i) => ({ id: `n${i + 1}`, role: h.role, focus: h.focus, parallel: h.parallel, deps: h.parallel ? [] : helpers.slice(0, i).map((_, j) => `n${j + 1}`) }))
+}
 
 /** What `/route run` asks for: the smallest helper set that helps, never a fixed team. */
 export function planRun(category: RoutecraftCategory, text: string, maxHelpers: number): RunPlan {
@@ -94,7 +110,7 @@ export function planRun(category: RoutecraftCategory, text: string, maxHelpers: 
   const wantsChange = !readOnly && s.engineering.some(x => x === 'implement' || x === 'fix' || x === 'change' || x === 'refactor' || x === 'broad-edit')
   const helpers: RunPlan['helpers'] = []
   if (category === 'routine' || category === 'uncertain' || category === 'continuation') {
-    return { steps: ['Small or unclear task: handle it directly in the main session; no helpers.'], helpers }
+    return { steps: ['Small or unclear task: handle it directly in the main session; no helpers.'], helpers, nodes: [] }
   }
   if (category === 'deep') {
     helpers.push({ role: 'scout', parallel: true, focus: 'map the relevant code paths and constraints' })
@@ -113,7 +129,7 @@ export function planRun(category: RoutecraftCategory, text: string, maxHelpers: 
     ...helpers.map((h, i) => `${i + 1}. routecraft:${h.role}${h.parallel ? ' (parallel, read-only)' : ''}: ${h.focus}`),
     `${helpers.length + 1}. Main session synthesizes the results and owns completion.`,
   ]
-  return { steps, helpers }
+  return { steps, helpers, nodes: planNodes(helpers) }
 }
 
 export function orchestrationContext(plan: RunPlan, skills: readonly RoutecraftSkillPick[], maxHelpers: number): string {
@@ -125,6 +141,7 @@ export function orchestrationContext(plan: RunPlan, skills: readonly RoutecraftS
     'Dispatch each helper with the Agent tool, subagent_type exactly as listed (e.g. "routecraft:scout"). Each handoff prompt must contain these headed sections:',
     'OBJECTIVE, SKILLS, EVIDENCE, ACCEPTANCE, ALLOWED TOOLS, OWNED FILES (builders: the exact files or directories they may edit; read-only roles: "none").',
     `SKILLS for handoffs (guidance): ${skillLine}.`,
+    'Helpers report their own progress to a local dashboard (their task lists and an optional tool); do not poll them or ask for percentages.',
     'A helper whose ROUTECRAFT_RESULT is failed, blocked or partial, or that was canceled, is not a success: say so in your summary. You own synthesis and completion.',
     'If the task turns out small, skip the helpers and do it directly.',
   ].join('\n')
@@ -171,7 +188,7 @@ export function admit(req: SpawnRequest, running: readonly RoutecraftHelper[], c
   const governed = role !== undefined || req.orchestrated || cfg.capAllAgents
   const notes: string[] = []
   if (!governed) return { ok: true, prompt: req.prompt, owns: [], notes }
-  const live = running.filter(h => h.status === 'running')
+  const live = running.filter(isActive)
   if (req.parentAgentId && !cfg.allowNested) {
     return { ok: false, reason: 'RouteCraft: helpers may not start helpers (nesting is off). Return your findings to the main session instead.' }
   }
@@ -196,46 +213,4 @@ export function admit(req: SpawnRequest, running: readonly RoutecraftHelper[], c
     if (!/ROUTECRAFT_RESULT/.test(prompt)) prompt = `${prompt}\n\n${RESULT_CONTRACT}`
   }
   return { ok: true, role, prompt, owns, notes }
-}
-
-export type HelperOutcome = NonNullable<RoutecraftHelper['result']> | undefined
-
-export function parseResult(answer: string): HelperOutcome {
-  const idx = answer.lastIndexOf('ROUTECRAFT_RESULT')
-  if (idx < 0) return undefined
-  const rest = answer.slice(idx + 'ROUTECRAFT_RESULT'.length)
-  const start = rest.indexOf('{')
-  if (start < 0) return undefined
-  let depth = 0
-  for (let i = start; i < rest.length; i++) {
-    if (rest[i] === '{') depth++
-    else if (rest[i] === '}' && --depth === 0) {
-      try {
-        const v = JSON.parse(rest.slice(start, i + 1)) as Record<string, unknown>
-        const list = (x: unknown) => (Array.isArray(x) ? x.map(y => (typeof y === 'string' ? y : JSON.stringify(y))).slice(0, 30) : [])
-        return { status: String(v.status ?? 'unknown'), changedFiles: list(v.changed_files), checks: list(v.checks), unresolved: list(v.unresolved) }
-      } catch {
-        return undefined
-      }
-    }
-  }
-  return undefined
-}
-
-/** A helper's end as a status: canceled or errored runs are never successes. */
-export function helperStatus(e: { isAborted: boolean; reason?: string; answer: string }): { status: RoutecraftHelper['status']; result: HelperOutcome } {
-  if (e.isAborted || e.reason === 'aborted') return { status: 'canceled', result: parseResult(e.answer) }
-  if (e.reason === 'error' || e.reason === 'refusal') return { status: 'failed', result: parseResult(e.answer) }
-  const result = parseResult(e.answer)
-  if (!result) return { status: 'unknown', result }
-  const s = result.status.toLowerCase()
-  const status: RoutecraftHelper['status'] = s === 'done' ? 'done' : s === 'partial' ? 'partial' : s === 'blocked' ? 'blocked' : s === 'failed' ? 'failed' : 'unknown'
-  return { status, result }
-}
-
-/** Keep running helpers and the most recent finished ones, bounded. */
-export function pruneHelpers(list: readonly RoutecraftHelper[], keepDone = 6): RoutecraftHelper[] {
-  const running = list.filter(h => h.status === 'running')
-  const done = list.filter(h => h.status !== 'running').sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0)).slice(0, keepDone)
-  return [...running, ...done]
 }

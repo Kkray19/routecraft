@@ -28,6 +28,9 @@ export type World = {
   toolCalls: string[]
   denyTools: boolean
   denyAppend: boolean
+  agentList: { id: string; status: string }[]
+  toolsRegistered: string[]
+  toolResult: unknown
 }
 
 export const RESOLVE: Record<string, string> = { haiku: 'claude-haiku-5-5', sonnet: 'claude-sonnet-5-5', opus: 'claude-opus-5-5' }
@@ -58,6 +61,9 @@ export function world(over: Partial<World> = {}): World {
     toolCalls: [],
     denyTools: false,
     denyAppend: false,
+    agentList: [],
+    toolsRegistered: [],
+    toolResult: 'ok',
     ...over,
   }
 }
@@ -81,7 +87,13 @@ export function stub(on: any, w: World) {
   on('command.list', () => ({ value: COMMANDS }))
   on('command.register', ($: any, e: any) => ({ value: { command: e.name } }))
   on('agent.register', ($: any, e: any) => ({ value: { agent: `routecraft:${e.name}` } }))
-  on('agent.list', () => ({ value: [] }))
+  on('agent.list', () => ({ value: w.agentList.map(a => ({ ...a, description: '', type: 'x' })) }))
+  on('tool.register', ($: any, e: any) => {
+    w.toolsRegistered.push(e.name)
+    return { value: { tool: `mcp__routecraft__${e.name}` } }
+  })
+  on('classic.SubagentStart', () => ({}))
+  on('classic.SubagentStop', () => ({}))
   on('settings.read', () => ({ value: w.settings }))
   on('session.model', () => (w.denySessionModel ? { deny: 'unavailable in this test' } : { value: w.sessionModel }))
   on('session.id', () => ({ value: 'sess-1' }))
@@ -116,7 +128,7 @@ export function stub(on: any, w: World) {
   on('turn.complete', () => ({ text: '' }))
   on('tool.call', ($: any, e: any) => {
     w.toolCalls.push(e.tool)
-    return w.denyTools ? { deny: 'Permission denied by the user' } : { result: 'ok' }
+    return w.denyTools ? { deny: 'Permission denied by the user' } : { result: w.toolResult }
   })
   on('command.run', ($: any, e: any) => {
     if (e.command === 'model') w.sessionModel = resolveModel(e.args.trim() || 'sonnet')
@@ -210,6 +222,9 @@ const PEEK = {
       if (e.args === 'registry') return { text: JSON.stringify((await $.state.get({ plugin: 'routecraft', key: 'registry' })).value ?? null) }
       if (e.args === 'usage') return { text: JSON.stringify((await $.state.get({ plugin: 'routecraft', key: 'usage' })).value ?? null) }
       if (e.args === 'run') return { text: JSON.stringify((await $.state.get({ plugin: 'routecraft', key: 'run' })).value ?? null) }
+      if (e.args === 'workflow') return { text: JSON.stringify((await $.state.get({ plugin: 'routecraft', key: 'workflow' })).value ?? null) }
+      if (e.args === 'expanded') return { text: JSON.stringify((await $.state.get({ plugin: 'routecraft', key: 'expanded' })).value ?? null) }
+      if (e.args === 'perf') return { text: JSON.stringify((await $.state.get({ plugin: 'routecraft', key: 'perf' })).value ?? null) }
       if (e.args === 'notice') return { text: JSON.stringify((await $.state.get({ plugin: 'routecraft', key: 'notice' })).value ?? null) }
       return { text: 'null' }
     })

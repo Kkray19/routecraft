@@ -9,17 +9,57 @@ import type {
   RoutecraftHelper,
   RoutecraftMode,
   RoutecraftModelStatus,
+  RoutecraftPerf,
   RoutecraftRecord,
   RoutecraftRole,
+  RoutecraftTask,
   RoutecraftUsageView,
+  RoutecraftWorkflow,
 } from '../types'
 import type { RouterConfig } from './config'
 import { MODES, deriveId, familyOf, isFullId, sanitizeConfig } from './config'
-import { HELP, explainText, helpersLines, historyText, lockLabel, routeLabel, skillsText, statusText, usageLines } from './format'
-import { HELPERS, HELPER_ROLES, admit, helperModelRole, helperRoleOf, helperStatus, orchestrationContext, planRun, pruneHelpers } from './orchestrate'
+import { HELP, explainText, helpersSummary, historyText, lockLabel, progressSnapshot, progressText, routeLabel, skillsText, statusText, usageLines } from './format'
+import { HELPERS, HELPER_ROLES, admit, helperModelRole, helperRoleOf, orchestrationContext, planRun } from './orchestrate'
 import type { ModelPolicy, PrevRoute } from './policy'
 import { availability, classify, decide, policyFor, roleFor } from './policy'
 import { buildRegistry, matchSkills, missingCatalog, skillGuidance } from './skills'
+import type { Card, Report } from './progress'
+import {
+  addWorkflowRetry,
+  addWorkflowScope,
+  applyList,
+  applyNativeTask,
+  applyReport,
+  applyTodos,
+  applyTurnEnd,
+  bar,
+  cardView,
+  claimNode,
+  clean,
+  criticalPath,
+  deriveCards,
+  firstSight,
+  fmtDur,
+  fmtRange,
+  isActive,
+  isEnded,
+  mainPhase,
+  markReloaded,
+  newTask,
+  newWorkflow,
+  noteActivity,
+  progressOf,
+  pruneTasks,
+  recordRun,
+  restartMain,
+  sanitizePerf,
+  shortModel,
+  snapshotWorkflow,
+  taskForNode,
+  toolEnded,
+  toolStarted,
+  workflowSummary,
+} from './progress'
 import { ZERO, add, addByModel, fmtUsage, fromApi, turnUsage } from './usage'
 
 const modeA = atom({ plugin: 'routecraft', key: 'mode' } as const, 'balanced')
@@ -34,10 +74,16 @@ const registryA = atom({ plugin: 'routecraft', key: 'registry' } as const, null)
 const usageA = atom({ plugin: 'routecraft', key: 'usage' } as const, null)
 const runA = atom({ plugin: 'routecraft', key: 'run' } as const, null)
 const noticeA = atom({ plugin: 'routecraft', key: 'notice' } as const, null)
+const workflowA = atom({ plugin: 'routecraft', key: 'workflow' } as const, null)
+const expandedA = atom({ plugin: 'routecraft', key: 'expanded' } as const, [])
+const perfA = atom({ plugin: 'routecraft', key: 'perf' } as const, { v: 1, samples: {} })
 
 const PANE = 'routecraft'
 const CMD = 'route'
 const RECENT_LIMIT = 30
+const PROGRESS_TOOL = 'mcp__routecraft__progress'
+const TICK_MS = 1_000
+const RECONCILE_MS = 5_000
 /** Origins whose text is the person's own request (or this plugin's /route run). */
 const CLASSIFIED_ORIGINS = new Set(['composer', 'bridge', 'sdk', 'scheduled-trigger', 'auto-continuation'])
 /** Built-in agent types that inherit the parent's model, so routing them overrides nothing they chose. */
@@ -298,7 +344,10 @@ async function resetSession($: $) {
   await update($, pendingA, () => null)
   await update($, runA, () => null)
   await update($, recentA, () => [])
-  await update($, helpersA, list => list.filter(h => h.status === 'running'))
+  // Agents still alive keep their cards; everything that ended is cleared.
+  await update($, helpersA, list => list.filter(t => !isEnded(t)))
+  await update($, workflowA, cur => (cur && cur.endedAt === undefined ? cur : null))
+  await update($, expandedA, () => [])
   await update($, noticeA, () => null)
 }
 
@@ -319,6 +368,267 @@ async function releaseLock($: $) {
 
 async function openPane($: $) {
   await $.ui.open({ id: PANE, title: 'RouteCraft' })
+}
+
+// ---------------------------------------------------------------- progress tracking
+
+/** Role -> the model alias a planned helper is expected to run on (used to look up comparable runs). */
+async function expectedModelFn($: $): Promise<(role: string) => string> {
+  const cfg = await loadConfig($)
+  const wf = await read($, workflowA)
+  return role => {
+    const hr = helperRoleOf(`routecraft:${role}`)
+    return hr ? cfg.roles[helperModelRole(hr, wf?.category ?? 'engineering')] : cfg.roles.engineering
+  }
+}
+
+/** Learn from a finished task: a comparable sample for later estimates, kept locally and bounded. */
+async function learnFrom($: $, t: RoutecraftTask) {
+  const before = await read($, perfA)
+  const next = recordRun(before, t)
+  if (next === before) return
+  await update($, perfA, p => recordRun(p, t))
+  await $.store.set('perf', await read($, perfA)).catch(() => undefined)
+}
+
+/** Ends the workflow once its main turn is over and nothing it started is still alive. */
+async function settleWorkflow($: $, now: number) {
+  const wf = await read($, workflowA)
+  if (!wf || wf.endedAt !== undefined || !isEnded(wf.main)) return
+  const tasks = await read($, helpersA)
+  if (tasks.some(isActive)) return
+  let done: RoutecraftWorkflow = wf
+  for (const n of wf.nodes) if (!taskForNode(n.id, tasks)) done = addWorkflowScope(done, `planned ${n.role} was never started`)
+  done = { ...done, endedAt: now }
+  await update($, workflowA, cur => (cur && cur.id === wf.id && cur.endedAt === undefined ? done : cur))
+  const cards = deriveCards(done, tasks, await expectedModelFn($))
+  await $.store.set('wf:last', snapshotWorkflow(done, cards, now)).catch(() => undefined)
+}
+
+/** Effects of a task reaching an end: log it, tell the person when it was not a clean finish, learn its duration. */
+async function afterTaskChanges($: $, before: readonly RoutecraftTask[], after: readonly RoutecraftTask[]) {
+  const was = new Map(before.map(t => [t.id, t]))
+  const ended = after.filter(t => isEnded(t) && was.has(t.id) && !isEnded(was.get(t.id)!))
+  if (ended.length === 0) return
+  try {
+    const now = await $.clock.now()
+    for (const t of ended) {
+      $.ui.log(
+        `task ${t.type} (${t.origin === 'orchestrated' ? 'via /route run' : 'Claude-requested'}) on ${shortModel(t.model)} ended ${t.status}${t.outcome ? ` (${t.outcome})` : ''} · evidence ${t.evidence} · ${fmtDur((t.endedAt ?? now) - t.startedAt)}${t.result ? ` · report ${t.result.status}, ${t.result.changedFiles.length} changed, ${t.result.unresolved.length} unresolved` : ''}`,
+      )
+      if (t.status !== 'completed' || t.outcome === 'partial') {
+        try {
+          $.ui.toast(`RouteCraft: ${t.role} ${t.agentId.slice(0, 8)} ended ${t.status}${t.outcome && t.outcome !== 'not-reported' ? ` (${t.outcome})` : ''}`)
+        } catch {
+          // A refused toast changes nothing about the record.
+        }
+      }
+      await learnFrom($, t)
+    }
+    await settleWorkflow($, now)
+  } catch {
+    // Bookkeeping only.
+  }
+}
+
+/** Applies `fn` to the tasks and runs the end-of-task effects for any that finished by it. */
+async function mutateTasks($: $, fn: (list: RoutecraftTask[]) => RoutecraftTask[]) {
+  let before: RoutecraftTask[] = []
+  let after: RoutecraftTask[] = []
+  await update($, helpersA, list => {
+    before = list as RoutecraftTask[]
+    after = fn(before)
+    return after
+  })
+  await afterTaskChanges($, before, after)
+}
+
+/** Off mode observes nothing: prompts, requests and agents pass through exactly as without the mod. */
+async function trackingOn($: $): Promise<boolean> {
+  return (await read($, modeA)) !== 'off'
+}
+
+/** The actor an event belongs to: a tracked agent, or the workflow's main session. Returns whether it was found. */
+async function applyToActor($: $, agentId: string | undefined, fn: (t: RoutecraftTask) => RoutecraftTask): Promise<boolean> {
+  if (!(await trackingOn($))) return false
+  if (agentId === undefined) {
+    const wf = await read($, workflowA)
+    if (!wf || wf.endedAt !== undefined) return false
+    await update($, workflowA, cur => (cur && cur.endedAt === undefined ? { ...cur, main: fn(cur.main) } : cur))
+    return true
+  }
+  const known = (await read($, helpersA)).some(t => t.agentId === agentId)
+  if (!known) return false
+  await mutateTasks($, list => list.map(t => (t.agentId === agentId ? fn(t) : t)))
+  return true
+}
+
+async function ensureWorkflow($: $, now: number, category: RoutecraftWorkflow['category'], turnId: string | null): Promise<RoutecraftWorkflow> {
+  const cur = await read($, workflowA)
+  if (cur && cur.endedAt === undefined) return cur
+  const wf = newWorkflow({ id: turnId ?? `w${now}`, title: `${category} turn`, category, orchestrated: false, now, turnId })
+  await update($, workflowA, () => wf)
+  return wf
+}
+
+/** An agent started: a new card, or the card an earlier lifecycle event already opened. */
+async function trackSpawn(
+  $: $,
+  a: { agentId: string; description: string; subagentType: string; role: string; model: string; origin: 'orchestrated' | 'claude'; owns: string[]; parentAgentId?: string },
+) {
+  if (!(await trackingOn($))) return
+  const now = await $.clock.now()
+  const active = await read($, activeA)
+  const wf = await ensureWorkflow($, now, active?.taskCategory ?? 'uncertain', active?.turnId ?? null)
+  const hr = helperRoleOf(a.subagentType)
+  const tasks = await read($, helpersA)
+  const claim = a.origin === 'orchestrated' && a.parentAgentId === undefined ? claimNode(wf, tasks, hr ?? a.role) : undefined
+  const fresh = newTask({
+    agentId: a.agentId,
+    name: a.description,
+    type: a.subagentType,
+    role: hr ?? a.role,
+    model: a.model,
+    origin: a.origin,
+    now,
+    owns: a.owns,
+    ...(claim ? { nodeId: claim.nodeId, attempt: claim.attempt } : {}),
+  })
+  const retried = claim && claim.attempt > 1 ? { ...fresh, retries: [`attempt ${claim.attempt} after the previous one did not succeed`] } : fresh
+  await mutateTasks($, list => {
+    const existing = list.find(t => t.agentId === a.agentId)
+    const merged: RoutecraftTask = existing
+      ? { ...existing, name: retried.name, role: retried.role, model: retried.model, origin: retried.origin, owns: retried.owns, ...(retried.nodeId ? { nodeId: retried.nodeId, attempt: retried.attempt, retries: retried.retries } : {}) }
+      : retried
+    const others = list.filter(t => t.agentId !== a.agentId).map(t => (claim?.supersedes === t.id ? { ...t, supersededBy: a.agentId } : t))
+    return pruneTasks([...others, merged])
+  })
+  if (wf.orchestrated && a.origin === 'orchestrated' && a.parentAgentId === undefined && !claim) {
+    await update($, workflowA, cur => (cur ? addWorkflowScope(cur, `unplanned ${hr ?? a.role} added`) : cur))
+  }
+}
+
+/** The runtime started an agent this mod has not seen spawn (an event before a reload, say). */
+async function seeAgent($: $, agentId: string, agentType: string) {
+  if (!(await trackingOn($))) return
+  const now = await $.clock.now()
+  const tasks = await read($, helpersA)
+  if (tasks.some(t => t.agentId === agentId)) {
+    await applyToActor($, agentId, t => noteActivity(t, now, 'agent started', { starts: true }))
+    return
+  }
+  const hr = helperRoleOf(agentType)
+  await mutateTasks($, list => pruneTasks([...list, newTask({ agentId, name: clean(agentType, 40), type: clean(agentType, 40), role: hr ?? clean(agentType, 30), model: 'unknown', origin: 'claude', now, evidence: 'SubagentStart' })]))
+}
+
+/** Reconcile every live task with the runtime's own agent list. Local only: no model call. */
+async function reconcileTasks($: $) {
+  try {
+    if (!(await trackingOn($))) return
+    const tasks = await read($, helpersA)
+    if (!tasks.some(t => !isEnded(t) && t.status !== 'pending')) return
+    const live = await $.agent.list()
+    const now = await $.clock.now()
+    await mutateTasks($, list => list.map(t => (isEnded(t) ? t : applyList(t, live.find(x => x.id === t.agentId), now))))
+  } catch {
+    // Reconciling is best effort; the lifecycle events are the primary signal.
+  }
+}
+
+/** One second tick: redraw the dashboard so elapsed times move. Never calls a model. */
+async function tick($: $) {
+  try {
+    const tasks = await read($, helpersA)
+    const wf = await read($, workflowA)
+    if (tasks.some(isActive) || (wf && wf.endedAt === undefined && wf.main.status === 'running')) $.ui.invalidate('ui.render')
+  } catch {
+    // Nothing to redraw.
+  }
+}
+
+type ToolEvent = { tool: string; tool_use_id?: string; agentId?: string }
+
+async function trackToolStart($: $, agentId: string | undefined, tool: string) {
+  try {
+    const now = await $.clock.now()
+    await applyToActor($, agentId, t => toolStarted(t, tool, now))
+  } catch {
+    // Observation only: the tool runs regardless.
+  }
+}
+
+async function trackToolEnd($: $, agentId: string | undefined, tool: string) {
+  try {
+    const now = await $.clock.now()
+    await applyToActor($, agentId, t => toolEnded(t, tool, now))
+  } catch {
+    // Observation only.
+  }
+}
+
+/** What a finished native tool call says about the work: skills used, task lists, tasks. The call itself is untouched. */
+async function observeTool($: $, e: ToolEvent, result: unknown) {
+  try {
+    const failed = Boolean((result as { deny?: unknown; isError?: unknown } | undefined)?.deny || (result as { isError?: unknown } | undefined)?.isError)
+    if (failed) return
+    const now = await $.clock.now()
+    const input = e as unknown as Record<string, unknown>
+    if (e.tool === 'Skill' && e.agentId === undefined) {
+      const name = String(input.skill ?? '')
+      if (name) await update($, activeA, a => (a && !a.skillsInvoked.includes(name) ? { ...a, skillsInvoked: [...a.skillsInvoked, name] } : a))
+      return
+    }
+    const once = (fn: (t: RoutecraftTask) => RoutecraftTask) => (t: RoutecraftTask) => {
+      const seen = firstSight(t, e.tool_use_id)
+      return seen.first ? fn(seen.task) : t
+    }
+    if (e.tool === 'TodoWrite') {
+      await applyToActor($, e.agentId, once(t => applyTodos(t, input.todos, now)))
+    } else if (e.tool === 'TaskCreate') {
+      const id = createdTaskId(result)
+      await applyToActor($, e.agentId, once(t => applyNativeTask(t, 'TaskCreate', {}, id, now)))
+    } else if (e.tool === 'TaskUpdate') {
+      await applyToActor($, e.agentId, once(t => applyNativeTask(t, 'TaskUpdate', input as { taskId?: unknown; status?: unknown; activeForm?: unknown; subject?: unknown }, undefined, now)))
+    }
+  } catch {
+    // Observation only.
+  }
+}
+
+/** An agent's report to the dashboard. Answered here because nothing beneath implements the tool; it writes local state only. */
+async function answerProgress($: $, e: ToolEvent): Promise<{ result: string }> {
+  try {
+    if (!(await trackingOn($))) return { result: 'RouteCraft is off: nothing was recorded.' }
+    const now = await $.clock.now()
+    const input = e as unknown as Report
+    let ack = 'recorded'
+    let duplicate = false
+    const found = await applyToActor($, e.agentId, t => {
+      const seen = firstSight(t, e.tool_use_id)
+      if (!seen.first) {
+        duplicate = true
+        return t
+      }
+      const r = applyReport(seen.task, input, now)
+      ack = r.ack
+      return r.task
+    })
+    if (!found) return { result: 'not tracked: no active RouteCraft workflow or agent card for this caller, so nothing was recorded.' }
+    return { result: duplicate ? 'already recorded (duplicate call)' : ack }
+  } catch (err) {
+    return { result: `not recorded: ${String(err).slice(0, 100)}` }
+  }
+}
+
+function createdTaskId(result: unknown): string | undefined {
+  const r = (result as { result?: unknown } | undefined)?.result
+  const id = (r as { task?: { id?: unknown } } | undefined)?.task?.id
+  if (typeof id === 'string') return id
+  return typeof r === 'string' ? /[Tt]ask\s+#?([\w-]+)/.exec(r)?.[1] : undefined
+}
+
+async function toggleCard($: $, id: string) {
+  await update($, expandedA, list => (list.includes(id) ? list.filter(x => x !== id) : [...list, id].slice(-30)))
 }
 
 /** Sends a /route run task: the plan as a model-only note, then the task text as typed. */
@@ -359,6 +669,9 @@ async function runCommand($: $, args: string): Promise<string> {
         lock: await read($, lockA),
         models: await read($, modelsA),
         helpers: await read($, helpersA),
+        workflow: await read($, workflowA),
+        perf: await read($, perfA),
+        expectedModel: await expectedModelFn($),
         usage: await read($, usageA),
         registry: await read($, registryA),
         sessionModel: await $.session.model(),
@@ -419,8 +732,9 @@ async function runCommand($: $, args: string): Promise<string> {
       const match = matchSkills(rest, d.taskCategory, await read($, registryA), cfg.maxSkills)
       const plan = planRun(d.taskCategory, rest, cfg.maxHelpers)
       // The route is set here, not by prompt.submit: a plugin's own submission may not pass its own hooks.
-      const snap = await withSend($, snapshotActive(d, ctx.now, match.picks, plan.helpers.length > 0))
+      const snap = { ...(await withSend($, snapshotActive(d, ctx.now, match.picks, plan.helpers.length > 0))), planNodes: plan.nodes, title: `run: ${clean(rest, 50)}` }
       await update($, pendingA, () => snap)
+      await openPane($).catch(() => undefined)
       await update($, runA, () => ({ text: rest, plan: plan.steps, createdAt: ctx.now }))
       const notes = plan.helpers.length > 0 ? [orchestrationContext(plan, match.picks, cfg.maxHelpers)] : []
       const guidance = skillGuidance(match.picks)
@@ -430,6 +744,18 @@ async function runCommand($: $, args: string): Promise<string> {
         void startRun($, rest, notes.join('\n\n'))
       })
       return [`Routing this task (${d.category}, model ${snap.sendModel ?? 'unchanged'}); your text is sent as typed:`, ...plan.steps.map(s => `  ${s}`)].join('\n')
+    }
+    case 'progress': {
+      const arg = restParts[0]?.toLowerCase()
+      if (arg === 'last') {
+        const last = await $.store.get('wf:last')
+        return last ? `Last finished workflow (stored: roles, models, statuses and durations only):\n${JSON.stringify(last, null, 2)}` : 'No finished workflow has been stored yet.'
+      }
+      const now = await $.clock.now()
+      await reconcileTasks($)
+      const view = { workflow: await read($, workflowA), tasks: await read($, helpersA), perf: await read($, perfA), now, expectedModel: await expectedModelFn($) }
+      if (arg === 'json') return JSON.stringify(progressSnapshot(view), null, 2)
+      return ['RouteCraft progress (local; every figure is counted from observed events, none from time or tokens):', ...progressText(view)].join('\n')
     }
     case 'history': {
       if (!restParts.includes('--all')) return historyText(await read($, recentA))
@@ -445,8 +771,9 @@ async function runCommand($: $, args: string): Promise<string> {
     case 'reset': {
       await resetSession($)
       if (restParts.includes('--all')) {
-        for (const k of await $.store.keys()) if (k.startsWith('history:') || k.startsWith('task:') || k === 'sessions' || k === 'config' || k === 'resolved') await $.store.delete(k)
+        for (const k of await $.store.keys()) if (k.startsWith('history:') || k.startsWith('task:') || k === 'sessions' || k === 'config' || k === 'resolved' || k === 'perf' || k === 'wf:last') await $.store.delete(k)
         await update($, modeA, () => 'balanced')
+        await update($, perfA, () => ({ v: 1 as const, samples: {} }))
         await releaseLock($)
         return 'Cleared this session\'s routes and all stored RouteCraft history and settings (mode back to balanced).'
       }
@@ -484,8 +811,44 @@ export const register: Register = on => {
       }
       await detectUserLock($)
       await refreshRegistry($, false)
-      $.clock.every(15_000, () => {
-        void reconcileHelpers($)
+      try {
+        const stored = sanitizePerf(await $.store.get('perf'))
+        await update($, perfA, () => stored)
+      } catch {
+        // Estimates simply have no history.
+      }
+      try {
+        await $.tool.register({
+          name: 'progress',
+          description:
+            'Report your progress to the RouteCraft dashboard. Local only; it has no side effects. Report facts you observed (a phase you entered, a milestone you finished, a work-unit count, something you wait on, are blocked by, retried, or a scope change). Never report percentages or time estimates.',
+          inputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              phase: { type: 'string', maxLength: 40, description: 'The phase you are in now.' },
+              milestones: { type: 'array', maxItems: 8, items: { type: 'string', maxLength: 40 }, description: 'Declare your ordered milestones once, at the start.' },
+              done: { type: 'string', maxLength: 40, description: 'The milestone you just completed.' },
+              units_total: { type: 'integer', minimum: 0, maximum: 10000, description: 'How many work units you have found in total.' },
+              units_done: { type: 'integer', minimum: 0, maximum: 10000, description: 'How many of them are complete.' },
+              waiting_on: { type: 'string', maxLength: 80, description: 'What you are waiting for; an empty string clears it.' },
+              blocked: { type: 'string', maxLength: 80, description: 'What blocks you; an empty string clears it.' },
+              retry: { type: 'string', maxLength: 80, description: 'Why you are retrying something.' },
+              scope_change: { type: 'string', maxLength: 80, description: 'How the work you were given has changed.' },
+            },
+          },
+        })
+      } catch (err) {
+        $.ui.log(`progress tool not registered: ${String(err).slice(0, 120)}`)
+      }
+      // A reload keeps the session's state but loses events in between: the runtime's agent list settles it.
+      await update($, helpersA, list => list.map(markReloaded))
+      await reconcileTasks($)
+      $.clock.every(RECONCILE_MS, () => {
+        void reconcileTasks($)
+      })
+      $.clock.every(TICK_MS, () => {
+        void tick($)
       })
     } catch (err) {
       $.ui.log(`setup incomplete: ${String(err).slice(0, 160)}`)
@@ -573,6 +936,15 @@ export const register: Register = on => {
         }))
       }
       await update($, pendingA, () => null)
+      if (mode !== 'off') {
+        if (pending?.orchestrated && pending.planNodes && pending.planNodes.length > 0) {
+          const wf = newWorkflow({ id: e.turnId, title: pending.title ?? 'run', category: pending.taskCategory, orchestrated: true, now, turnId: e.turnId, nodes: pending.planNodes, model: pending.sendModel })
+          await update($, workflowA, () => wf)
+        } else {
+          // A turn that continues a workflow whose helpers are still alive keeps the same workflow.
+          await update($, workflowA, cur => (cur && cur.endedAt === undefined ? restartMain(cur, e.turnId, now) : cur))
+        }
+      }
     } catch {
       // Without a bound route the turn runs on the engine's model.
     }
@@ -593,6 +965,14 @@ export const register: Register = on => {
       }
     } catch {
       target = null
+    }
+
+    // A model request starting is observed activity for whoever made it.
+    try {
+      const at = await $.clock.now()
+      await applyToActor($, e.agentId, t => noteActivity(t, at, 'model request', { starts: true }))
+    } catch {
+      // Observation only.
     }
 
     const sent = target ? { ...e, model: target } : e
@@ -642,6 +1022,7 @@ export const register: Register = on => {
       const now = await $.clock.now()
       const u = fromApi(result?.usage ?? null)
       const answered = result?.usage?.model
+      if (answered && e.agentId === undefined) await applyToActor($, undefined, t => ({ ...noteActivity(t, now, 'model response'), model: answered }))
       if (answered) {
         await update($, usageA, v => addByModel(v, answered, u, now))
         // Only main-loop answers teach the resolver: subagents may run on the Agent tool's own alias table.
@@ -672,6 +1053,7 @@ export const register: Register = on => {
             }
           }
           const line = `${target} returned no response; this request went to ${e.model} instead (one fallback). ${target} is skipped for the rest of the session.`
+          await update($, workflowA, cur => (cur && cur.endedAt === undefined ? addWorkflowRetry(cur, `request retried once: ${target} returned nothing`) : cur))
           $.ui.log(line)
           $.ui.toast(`RouteCraft: ${line}`)
         } else if (target && answered) {
@@ -688,16 +1070,9 @@ export const register: Register = on => {
     try {
       const now = await $.clock.now()
       if (e.agentId !== undefined) {
-        const helpers = await read($, helpersA)
-        if (helpers.some(h => h.agentId === e.agentId && h.status === 'running')) {
-          const { status, result } = helperStatus({ isAborted: e.isAborted, reason: (e as { reason?: string }).reason, answer: e.answer })
-          await update($, helpersA, list =>
-            pruneHelpers(list.map(h => (h.agentId === e.agentId ? { ...h, status, endedAt: now, ...(result ? { result } : {}), ...(e.usage?.model ? { model: e.usage.model } : {}) } : h))),
-          )
-          const h = helpers.find(x => x.agentId === e.agentId)
-          $.ui.log(`helper ${h?.type ?? e.agentId.slice(0, 8)} (${h?.origin === 'orchestrated' ? 'via /route run' : 'Claude-requested'}) on ${e.usage?.model ?? h?.model ?? 'unknown'} ended ${status}${result ? ` · result ${result.status}, ${result.changedFiles.length} changed, ${result.unresolved.length} unresolved` : ' · no structured result'}`)
-          if (status !== 'done') $.ui.toast(`RouteCraft: helper ${e.agentId.slice(0, 8)} ended ${status}`)
-        }
+        // The engine's own end evidence for an agent's loop. A repeated or replayed event changes nothing.
+        const model = e.usage?.model
+        await applyToActor($, e.agentId, t => applyTurnEnd(t, { turnId: e.turnId, reason: e.reason, isAborted: e.isAborted, answer: e.answer, ...(model ? { model } : {}) }, now, 'turn.complete'))
       } else {
         const a = await read($, activeA)
         if (a && a.turnId === e.turnId) {
@@ -729,8 +1104,15 @@ export const register: Register = on => {
             await $.store.set(`task:${await $.session.id()}`, task).catch(() => undefined)
           }
         }
+        // The main session's turn ended: finished, interrupted or failed. Helpers it started keep their own state.
+        await update($, workflowA, cur =>
+          cur && cur.endedAt === undefined && cur.turnId === e.turnId
+            ? { ...cur, main: applyTurnEnd(cur.main, { turnId: e.turnId, reason: e.reason, isAborted: e.isAborted, answer: '', ...(e.usage?.model ? { model: e.usage.model } : {}) }, now, 'turn.complete') }
+            : cur,
+        )
         await refreshUsage($)
-        await reconcileHelpers($)
+        await reconcileTasks($)
+        await settleWorkflow($, now)
       }
     } catch {
       // The answer is shown as it was either way.
@@ -738,18 +1120,21 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('tool.call', { tool: 'Skill' }, async ($, e, next) => {
-    const result = await next(e)
+  on('tool.call', async ($, e, next) => {
+    const tool = String(e.tool)
+    // RouteCraft's own reporting tool is the only call answered here; every other call goes to the
+    // native permission check and the tool exactly as it arrived.
+    if (tool === PROGRESS_TOOL) return answerProgress($, e)
+    await trackToolStart($, e.agentId, tool)
+    let result
     try {
-      if (e.agentId === undefined && !result.deny && !result.isError) {
-        const name = String((e as { skill?: unknown }).skill ?? '')
-        if (name) await update($, activeA, a => (a && !a.skillsInvoked.includes(name) ? { ...a, skillsInvoked: [...a.skillsInvoked, name] } : a))
-      }
-    } catch {
-      // Observation only.
+      result = await next(e)
+    } finally {
+      await trackToolEnd($, e.agentId, tool)
     }
+    await observeTool($, e, result)
     return result
-  }).catch(($, e, next) => next(e))
+  }).catch(($, e, next) => (next.called ? next(e) : String(e.tool) === PROGRESS_TOOL ? { result: 'RouteCraft progress is unavailable right now.' } : next(e)))
 
   on('agent.spawn', async ($, e, next) => {
     let input = e
@@ -801,15 +1186,33 @@ export const register: Register = on => {
     const out = await next(input)
     try {
       if (!out.deny && out.agentId) {
-        const now = await $.clock.now()
-        const helper: RoutecraftHelper = { agentId: out.agentId, type: e.subagentType, role, description: e.description.slice(0, 80), model: out.model, origin, status: 'running', startedAt: now, owns }
-        await update($, helpersA, list => pruneHelpers([...list.filter(h => h.agentId !== helper.agentId), helper]))
+        await trackSpawn($, { agentId: out.agentId, description: e.description, subagentType: e.subagentType, role, model: out.model, origin, owns, parentAgentId: e.parentAgentId })
       }
     } catch {
-      // The spawn stands; only its row in the pane is missing.
+      // The spawn stands; only its card in the dashboard is missing.
     }
     return out
   }).catch(($, e, next) => next(e))
+
+  // The runtime's own start and stop signals for subagents. Observed and passed on untouched.
+  on('classic.SubagentStart', async ($, e, next) => {
+    try {
+      await seeAgent($, e.agent_id, e.agent_type)
+    } catch {
+      // Observation only.
+    }
+    return next(e)
+  })
+
+  on('classic.SubagentStop', async ($, e, next) => {
+    try {
+      const now = await $.clock.now()
+      await applyToActor($, e.agent_id, t => applyTurnEnd(t, { isAborted: false, answer: e.last_assistant_message ?? '' }, now, 'SubagentStop'))
+    } catch {
+      // Observation only.
+    }
+    return next(e)
+  })
 
   on('command.run', { command: 'route' }, async ($, e, next) => {
     // Answer /route only when RouteCraft registered it; never another plugin's command.
@@ -830,9 +1233,11 @@ export const register: Register = on => {
     const lock = await read($, lockA)
     const helpers = await read($, helpersA)
     const notice = await read($, noticeA)
+    const wf = await read($, workflowA)
     const cols = e.props.bodyColumns
-    const running = helpers.filter(h => h.status === 'running').length
-    const failed = helpers.filter(h => h.status === 'failed' || h.status === 'canceled' || h.status === 'blocked').length
+    const cfg = await loadConfig($)
+    const running = helpers.filter(isActive).length
+    const failed = helpers.filter(h => h.status === 'failed' || h.status === 'canceled' || (h.status === 'blocked' && h.endedAt !== undefined)).length
     const shown = pending ?? active
     const model =
       mode === 'off' ? 'off'
@@ -843,10 +1248,22 @@ export const register: Register = on => {
     const cat = shown ? (shown.category === 'continuation' ? `cont:${shown.taskCategory}` : shown.category) : '—'
     const skills = shown?.skills.length ? shown.skills.map(s => s.name.split(':').pop()).join(', ') : 'none'
     const narrow = cols < 72
+    // The workflow segment appears only while there is a workflow to follow.
+    let flow = ''
+    let flowShort = ''
+    if (mode !== 'off' && wf && wf.endedAt === undefined) {
+      const now = await $.clock.now()
+      const cards = deriveCards(wf, helpers, await expectedModelFn($))
+      const path = criticalPath(cards, await read($, perfA), now)
+      const p = workflowSummary(wf, cards, path, now).progress
+      const eta = path.overall.kind === 'range' ? `ETA ${fmtRange(path.overall.lo, path.overall.hi)}` : path.overall.kind === 'none' ? (path.overall.reason === 'insufficient' ? 'ETA: insufficient data' : 'ETA: none') : ''
+      flowShort = p.basis === 'planned-tasks' ? ` · ${p.done}/${p.total}` : ` · ${cards.length} agents`
+      flow = p.basis === 'planned-tasks' ? ` · run ${p.done}/${p.total} planned${eta ? ` · ${eta}` : ''}` : ` · ${cards.length} agent${cards.length === 1 ? '' : 's'}, completion unknown`
+    }
     const line =
       mode === 'off' ? (narrow ? 'RouteCraft off' : 'RouteCraft off: prompts and requests pass through unchanged')
-      : narrow ? `RC ${mode.slice(0, 3)} · ${model} · ${cat} · ${shown?.skills.length ?? 0}sk · ${running}h`
-      : `RouteCraft ${mode} · ${model} · ${cat} · skills: ${skills} · helpers ${running}/${(await loadConfig($)).maxHelpers}${failed ? ` (${failed} not ok)` : ''}`
+      : narrow ? `RC ${mode.slice(0, 3)} · ${model} · ${cat} · ${shown?.skills.length ?? 0}sk · ${running}h${flowShort}`
+      : `RouteCraft ${mode} · ${model} · ${cat} · skills: ${skills} · helpers ${running}/${cfg.maxHelpers}${failed ? ` (${failed} not ok)` : ''}${flow}`
     return (
       <Box flexDirection="column">
         <Box flexDirection="row" gap={1}>
@@ -882,6 +1299,17 @@ export const register: Register = on => {
     const now = await $.clock.now()
     const cols = Math.max(20, e.props.bodyColumns)
     const cut = (s: string) => (s.length > cols ? `${s.slice(0, cols - 1)}…` : s)
+    const wf = await read($, workflowA)
+    const perf = await read($, perfA)
+    const expanded = await read($, expandedA)
+    const expectedModel = await expectedModelFn($)
+    const derived = deriveCards(wf, helpers, expectedModel)
+    const path = criticalPath(derived, perf, now)
+    const sum = wf ? workflowSummary(wf, derived, path, now) : null
+    const barW = cols < 50 ? 8 : 16
+    const colorOf = (t: string) => (t === 'ok' ? 'success' : t === 'active' ? 'claude' : t === 'warn' ? 'warning' : t === 'error' ? 'error' : 'inactive')
+    const mainCard: Card[] = wf ? [{ ...wf.main, name: wf.title, phase: mainPhase(wf, helpers) } as Card] : []
+    const allCards: Card[] = [...mainCard, ...derived]
     const shown = pending ?? active
     const section = (title: string) => (
       <Text bold color="claude">
@@ -900,6 +1328,37 @@ export const register: Register = on => {
           <Button key="rc-refresh" label="Rescan" onPress={() => void refreshRegistry($, false)} />
           <Button key="rc-reset" label="Reset session" onPress={() => void resetSession($)} />
         </Box>
+        {section('Progress')}
+        {sum ? (
+          <Box flexDirection="column">
+            <Text wrap="wrap">{sum.lines[0]}</Text>
+            <Text wrap="wrap">{`${bar(sum.progress.fraction, barW)} ${sum.progress.label}${sum.progress.note ? ` (${sum.progress.note})` : ''}`}</Text>
+            <Text wrap="wrap">{sum.lines[2]}</Text>
+            <Text wrap="wrap">{sum.lines[3]}</Text>
+            <Text dimColor wrap="wrap">{sum.lines[4]}</Text>
+          </Box>
+        ) : (
+          <Text dimColor wrap="wrap">No workflow yet. Agents show here as they start; /route run builds a planned one.</Text>
+        )}
+        <Box flexDirection="row" flexWrap="wrap" gap={1}>
+          <Button key="rc-expand-all" label="Expand all" onPress={() => void update($, expandedA, () => allCards.map(c => c.id).slice(0, 30))} />
+          <Button key="rc-collapse-all" label="Collapse all" onPress={() => void update($, expandedA, () => [])} />
+        </Box>
+        {allCards.map(card => {
+          const v = cardView(card, now, path)
+          const open = expanded.includes(card.id)
+          return (
+            <Box key={`rc-card-box-${card.id}`} flexDirection="column">
+              <Box flexDirection="row" gap={1}>
+                <Button key={`rc-card-${card.id}`} label={open ? '▾' : '▸'} plain onPress={() => void toggleCard($, card.id)} />
+                <Text color={colorOf(v.tone)} wrap="truncate-end">{`${v.glyph} ${v.head}`}</Text>
+              </Box>
+              <Text dimColor wrap="wrap">{`  ${v.timing}`}</Text>
+              <Text wrap="wrap">{`  ${bar(v.progress.fraction, barW)} ${v.progress.label}${v.progress.note ? ` (${v.progress.note})` : ''}`}</Text>
+              {open ? v.details.map((d, i) => <Text key={`rc-card-${card.id}-d${i}`} dimColor wrap="wrap">{`    · ${d}`}</Text>) : <Text dimColor wrap="truncate-end">{`  remaining: ${v.eta}`}</Text>}
+            </Box>
+          )
+        })}
         {section(pending ? 'Proposed route (next turn)' : 'Route')}
         <Text wrap="wrap">{cut(`${routeLabel(shown)} · ${shown ? `${shown.category} · conf ${shown.confidence.toFixed(2)}` : ''}`)}</Text>
         {(shown?.explain ?? []).map((x, i) => (
@@ -923,12 +1382,6 @@ export const register: Register = on => {
             </Text>
           )
         })}
-        {section(`Helpers (${helpers.filter(h => h.status === 'running').length}/${cfg.maxHelpers} running)`)}
-        {helpersLines(helpers, now).map((l, i) => (
-          <Text key={`rc-helper-${i}`} wrap="truncate-end" color={/^\s+(failed|canceled|blocked)/.test(l) ? 'error' : undefined}>
-            {l.trim()}
-          </Text>
-        ))}
         {section('Recent routes')}
         {recent.length === 0 ? <Text dimColor>none yet</Text> : null}
         {recent.slice(0, 6).map((r, i) => (
@@ -945,27 +1398,4 @@ export const register: Register = on => {
       </Box>
     )
   })
-}
-
-async function reconcileHelpers($: $) {
-  try {
-    const helpers = await read($, helpersA)
-    if (!helpers.some(h => h.status === 'running')) return
-    const live = await $.agent.list()
-    const now = await $.clock.now()
-    await update($, helpersA, list =>
-      pruneHelpers(
-        list.map(h => {
-          if (h.status !== 'running') return h
-          const info = live.find(x => x.id === h.agentId)
-          if (!info) return now - h.startedAt > 30 * 60_000 ? { ...h, status: 'unknown' as const, endedAt: now } : h
-          if (info.status === 'failed') return { ...h, status: 'failed' as const, endedAt: now }
-          if (info.status === 'killed') return { ...h, status: 'canceled' as const, endedAt: now }
-          return h
-        }),
-      ),
-    )
-  } catch {
-    // Reconciling is best effort; turn.complete is the primary signal.
-  }
 }

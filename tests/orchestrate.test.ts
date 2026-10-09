@@ -2,18 +2,11 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import type { RoutecraftHelper } from '../types'
 import { DEFAULT_CONFIG } from '../hooks/config'
-import { admit, helperModelRole, helperStatus, missingSections, ownedFiles, parseResult, planRun, pruneHelpers } from '../hooks/orchestrate'
+import { admit, helperModelRole, missingSections, ownedFiles, parseResult, planRun } from '../hooks/orchestrate'
+import { newTask } from '../hooks/progress'
 
 const helper = (over: Partial<RoutecraftHelper>): RoutecraftHelper => ({
-  agentId: 'a1',
-  type: 'routecraft:scout',
-  role: 'scout',
-  description: 'x',
-  model: 'haiku',
-  origin: 'orchestrated',
-  status: 'running',
-  startedAt: 0,
-  owns: [],
+  ...newTask({ agentId: 'a1', name: 'x', type: 'routecraft:scout', role: 'scout', model: 'haiku', origin: 'orchestrated', now: 0 }),
   ...over,
 })
 
@@ -46,7 +39,7 @@ describe('admission', () => {
     const r = admit({ subagentType: 'routecraft:scout', prompt: 'OBJECTIVE: x', orchestrated: true }, running, DEFAULT_CONFIG)
     expect(r.ok).toBe(false)
     if (!r.ok) expect(r.reason).toMatch(/limit 2/)
-    const done = [helper({ agentId: 'a', status: 'done' }), helper({ agentId: 'b' })]
+    const done = [helper({ agentId: 'a', status: 'completed', endedAt: 5 }), helper({ agentId: 'b' })]
     expect(admit({ subagentType: 'routecraft:scout', prompt: 'x', orchestrated: true }, done, DEFAULT_CONFIG).ok).toBe(true)
   })
 
@@ -91,21 +84,5 @@ describe('results', () => {
     expect(r?.status).toBe('done')
     expect(r?.changedFiles).toEqual(['a.ts'])
     expect(r?.checks.length).toBe(1)
-  })
-
-  test('canceled, errored and unstructured runs are never successes', () => {
-    const ok = 'ROUTECRAFT_RESULT {"status":"done","changed_files":[],"checks":[],"unresolved":[]}'
-    expect(helperStatus({ isAborted: true, reason: 'aborted', answer: ok }).status).toBe('canceled')
-    expect(helperStatus({ isAborted: false, reason: 'error', answer: ok }).status).toBe('failed')
-    expect(helperStatus({ isAborted: false, reason: 'answer', answer: 'all good!' }).status).toBe('unknown')
-    expect(helperStatus({ isAborted: false, reason: 'answer', answer: ok.replace('done', 'blocked') }).status).toBe('blocked')
-    expect(helperStatus({ isAborted: false, reason: 'answer', answer: ok }).status).toBe('done')
-  })
-
-  test('finished helpers are pruned, running ones kept', () => {
-    const list = Array.from({ length: 10 }, (_, i) => helper({ agentId: `d${i}`, status: 'done', endedAt: i }))
-    const kept = pruneHelpers([...list, helper({ agentId: 'live' })])
-    expect(kept.length).toBe(7)
-    expect(kept[0]?.agentId).toBe('live')
   })
 })
