@@ -26,6 +26,7 @@ import {
   noteActivity,
   parseResult,
   progressOf,
+  pruneTasks,
   recordRun,
   remainingFromSamples,
   sanitizePerf,
@@ -553,3 +554,65 @@ describe('formatting and parsing', () => {
     expect(parseResult('ROUTECRAFT_RESULT {broken')).toBeUndefined()
   })
 })
+
+describe('LIVE REGRESSIONS (desktop pane, 2026-10-09)', () => {
+  const S = (...xs: number[]) => xs.map(x => x * 1000)
+  const say = (status: string) => `x\nROUTECRAFT_RESULT {"status":"${status}","changed_files":[],"checks":[],"unresolved":["add() not found"]}`
+
+  test('one card per agent: a racing second card for the same agent is dropped, the first kept', () => {
+    const spawned = mk({ id: 'c1', agentId: 'ag', name: 'Read LocalNook README' })
+    const seen = mk({ id: 'c2', agentId: 'ag', name: 'routecraft:scout', evidence: 'SubagentStart' })
+    const other = mk({ id: 'c3', agentId: 'ag2' })
+    expect(pruneTasks([spawned, seen, other]).map(t => t.id)).toEqual(['c1', 'c3'])
+  })
+
+  test('a helper that ended blocked or partial has nothing left to run: no "running long" estimate', () => {
+    const perf = perfOf({ 'scout|sonnet': S(20, 30, 40) })
+    const endAs = (status: string) => applyTurnEnd(mk({ id: 's1', agentId: 's1', nodeId: 'n1', startedAt: T0 - 600_000 }), { turnId: 'a', reason: 'answer', isAborted: false, answer: say(status) }, T0 - 500_000, 'turn.complete')
+    // Live: "tasks: 2 completed" yet "left: no estimate (running long)" ten minutes after both had ended.
+    const partial = endAs('partial')
+    expect(partial).toMatchObject({ status: 'completed', outcome: 'partial' })
+    expect(taskEta({ ...partial, deps: [] }, perf, T0)).toMatchObject({ kind: 'none', reason: 'unreachable', detail: 'ended partial' })
+    const blocked = endAs('blocked')
+    expect(blocked).toMatchObject({ status: 'blocked', outcome: 'blocked' })
+    expect(taskEta({ ...blocked, deps: [] }, perf, T0)).toMatchObject({ kind: 'none', reason: 'unreachable' })
+    const wf = endMain(wfWith(PLAN.slice(0, 1)))
+    for (const t of [partial, blocked]) {
+      const path = criticalPath(deriveCards(wf, [t], () => 'sonnet'), perf, T0)
+      expect(path.overall).toEqual({ kind: 'done' })
+      expect(JSON.stringify(path)).not.toMatch(/running longer/)
+    }
+  })
+
+  test('a step that depends on a helper that ended partial cannot finish on schedule', () => {
+    const perf = perfOf({ 'scout|sonnet': S(20, 30, 40), 'builder|sonnet': S(60, 80, 100), 'reviewer|sonnet': S(10, 20, 30) })
+    const wf = wfWith(PLAN)
+    const partial = applyTurnEnd(mk({ id: 's1', agentId: 's1', nodeId: 'n1' }), { turnId: 'a', reason: 'answer', isAborted: false, answer: say('partial') }, T0 + 5, 'turn.complete')
+    const path = criticalPath(deriveCards(wf, [partial], () => 'sonnet'), perf, T0 + 10)
+    expect(path.overall).toMatchObject({ kind: 'none', reason: 'unreachable' })
+    expect((path.overall as { detail: string }).detail).toMatch(/ended partial/)
+  })
+
+  test('an unplanned workflow that has ended reports its observed end, not "completion unknown"', () => {
+    const wf = endMain(wfWith([], { orchestrated: false }))
+    const done = (id: string) => applyTurnEnd(mk({ id, agentId: id }), { turnId: id, reason: 'answer', isAborted: false, answer: 'ok' }, T0 + 5, 'turn.complete')
+    const all = workflowProgress(wf, deriveCards(wf, [done('a'), done('b')], () => 'sonnet'))
+    expect(all).toMatchObject({ basis: 'terminal', fraction: 1, label: 'ended · all 2 tasks completed · main completed' })
+    const blocked = applyTurnEnd(mk({ id: 'c', agentId: 'c' }), { turnId: 'c', reason: 'answer', isAborted: false, answer: say('blocked') }, T0 + 5, 'turn.complete')
+    const mixed = workflowProgress(wf, deriveCards(wf, [done('a'), blocked], () => 'sonnet'))
+    expect(mixed).toMatchObject({ basis: 'terminal', fraction: null, label: 'ended · 1 of 2 tasks succeeded · main completed' })
+    // Still running, no plan: there is nothing to count, so it stays unknown.
+    const open = wfWith([], { orchestrated: false })
+    expect(workflowProgress(open, deriveCards(open, [mk()], () => 'sonnet')).fraction).toBeNull()
+  })
+
+  test('the main session is not labeled "not-reported": only helpers are asked for a report', () => {
+    const wf = endMain(wfWith([], { orchestrated: false }))
+    expect(wf.main.outcome).toBe('not-reported')
+    const card = mainCard(wf, [])
+    expect(card.outcome).toBeUndefined()
+    expect(card.note ?? '').not.toMatch(/final report/)
+    expect(card.status).toBe('completed')
+  })
+})
+

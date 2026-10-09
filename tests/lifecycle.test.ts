@@ -54,6 +54,17 @@ describe('REGRESSION: agents that finish are completed, not unknown', () => {
     expect(hs[0]).toMatchObject({ agentId: 'agent-1', name: 'find add', status: 'running' })
   })
 
+  it('LIVE REGRESSION: SubagentStart racing the spawn never leaves two cards for one agent', async ($, on) => {
+    const w = world()
+    stub(on, w)
+    await boot($)
+    await Promise.all([$.agent.spawn(spawn({ description: 'Read LocalNook README' })), $.classic.SubagentStart({ agent_id: 'agent-1', agent_type: 'Explore' })])
+    await $.classic.SubagentStart({ agent_id: 'agent-1', agent_type: 'Explore' })
+    const hs = await state($, 'helpers')
+    expect(hs.length).toBe(1)
+    expect(hs[0]).toMatchObject({ agentId: 'agent-1', name: 'Read LocalNook README' })
+  })
+
   it('SubagentStop alone is enough evidence that an agent finished', async ($, on) => {
     const w = world()
     stub(on, w)

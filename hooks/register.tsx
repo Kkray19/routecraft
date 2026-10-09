@@ -526,13 +526,13 @@ async function trackSpawn(
 async function seeAgent($: $, agentId: string, agentType: string) {
   if (!(await trackingOn($))) return
   const now = await $.clock.now()
-  const tasks = await read($, helpersA)
-  if (tasks.some(t => t.agentId === agentId)) {
-    await applyToActor($, agentId, t => noteActivity(t, now, 'agent started', { starts: true }))
-    return
-  }
   const hr = helperRoleOf(agentType)
-  await mutateTasks($, list => pruneTasks([...list, newTask({ agentId, name: clean(agentType, 40), type: clean(agentType, 40), role: hr ?? clean(agentType, 30), model: 'unknown', origin: 'claude', now, evidence: 'SubagentStart' })]))
+  // Decided inside the update: the spawn's card can land between a read here and the write.
+  await mutateTasks($, list =>
+    list.some(t => t.agentId === agentId)
+      ? list.map(t => (t.agentId === agentId ? noteActivity(t, now, 'agent started', { starts: true }) : t))
+      : pruneTasks([...list, newTask({ agentId, name: clean(agentType, 40), type: clean(agentType, 40), role: hr ?? clean(agentType, 30), model: 'unknown', origin: 'claude', now, evidence: 'SubagentStart' })]),
+  )
 }
 
 /** Reconcile every live task with the runtime's own agent list. Local only: no model call. */

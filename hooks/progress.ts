@@ -466,7 +466,10 @@ export function markReloaded(t: RoutecraftTask): RoutecraftTask {
   return isActive(t) ? { ...t, reloaded: true } : t
 }
 
-export function pruneTasks(list: readonly RoutecraftTask[], keepEnded = 8): RoutecraftTask[] {
+export function pruneTasks(input: readonly RoutecraftTask[], keepEnded = 8): RoutecraftTask[] {
+  // One card per agent: two lifecycle events racing to open a card keep the first (the spawn's, with its name).
+  const seen = new Set<string>()
+  const list = input.filter(t => (seen.has(t.agentId) ? false : (seen.add(t.agentId), true)))
   const live = list.filter(t => !isEnded(t))
   const ended = list
     .filter(t => isEnded(t))
@@ -589,6 +592,11 @@ export function mainCard(wf: RoutecraftWorkflow, tasks: readonly RoutecraftTask[
   const phase = mainPhase(wf, tasks)
   const open = wf.endedAt === undefined && isEnded(wf.main) && wf.main.status === 'completed' && (tasks.some(isActive) || wf.nodes.some(n => !taskForNode(n.id, tasks)))
   const base: Card = { ...wf.main, name: wf.title, phase }
+  // Only helpers are asked for a final report; the main session not sending one is expected, not news.
+  if (base.outcome === 'not-reported') {
+    delete base.outcome
+    if (base.note === 'ended without a final report') delete base.note
+  }
   if (!open) return base
   const out: Card = { ...base, status: 'waiting', note: 'turn ended; waiting for helpers before it can synthesize' }
   delete out.endedAt
@@ -651,6 +659,13 @@ export function workflowProgress(wf: RoutecraftWorkflow, cards: readonly Card[])
       ...(wf.scopeChanges.length ? { note: 'scope changed' } : {}),
     }
   }
+  if (wf.endedAt !== undefined && cards.every(isEnded)) {
+    // No plan to count against, but the end itself is observed: every task and the main turn are over.
+    const ok = cards.filter(isSuccess).length
+    const clean = ok === cards.length && wf.main.status === 'completed'
+    const tasks = cards.length === 0 ? 'no helper tasks' : ok === cards.length ? `all ${cards.length} task${cards.length === 1 ? '' : 's'} completed` : `${ok} of ${cards.length} tasks succeeded`
+    return { basis: 'terminal', done: clean ? 1 : 0, total: 1, fraction: clean ? 1 : null, label: `ended · ${tasks} · main ${wf.main.status}` }
+  }
   return { basis: 'none', done: 0, total: 0, fraction: null, label: 'completion unknown · no plan and no declared work-unit total for this workflow' }
 }
 
@@ -698,6 +713,8 @@ function activeElapsed(t: RoutecraftTask, now: number): number {
 export function taskEta(t: Card, perf: RoutecraftPerf, now: number): Eta {
   if (isSuccess(t)) return { kind: 'done' }
   if (t.status === 'failed' || t.status === 'canceled') return { kind: 'none', reason: 'unreachable', detail: `${t.status}` }
+  // Ended without success (reported partial, blocked or failed): nothing is left to run, and it did not deliver.
+  if (isEnded(t)) return { kind: 'none', reason: 'unreachable', detail: `ended ${t.outcome ?? t.status}` }
   if (t.status === 'blocked') return { kind: 'none', reason: 'blocked', detail: t.blockedReason ? `blocked: ${t.blockedReason}` : 'blocked' }
   if (t.status === 'unknown') return { kind: 'none', reason: 'unknown', detail: 'state unknown' }
   if (t.status === 'waiting') return { kind: 'none', reason: 'paused', detail: t.waitingOn ? `waiting on ${t.waitingOn}` : (t.note ?? 'waiting') }
@@ -749,8 +766,8 @@ export function criticalPath(cards: readonly Card[], perf: RoutecraftPerf, now: 
     let out: { eta: Eta; chain: string[] }
     if (isSuccess(c)) {
       out = { eta: { kind: 'done' }, chain: [] }
-    } else if (c.status === 'failed' || c.status === 'canceled') {
-      out = { eta: { kind: 'none', reason: 'unreachable', detail: `${name(c)} ${c.status}` }, chain: [] }
+    } else if (isEnded(c)) {
+      out = { eta: { kind: 'none', reason: 'unreachable', detail: `${name(c)} ${c.status === 'completed' ? `ended ${c.outcome ?? 'completed'}` : c.status}` }, chain: [] }
     } else {
       const deps = (c.deps ?? []).map(id => byNode.get(id)).filter((x): x is Card => x !== undefined)
       let lo = 0
@@ -760,7 +777,7 @@ export function criticalPath(cards: readonly Card[], perf: RoutecraftPerf, now: 
       for (const d of deps) {
         const f = finish(d)
         if (f.eta.kind === 'none') {
-          blockedBy = f.eta.reason === 'unreachable' ? `depends on ${name(d)}, which ${d.status === 'failed' ? 'failed' : d.status === 'canceled' ? 'was canceled' : 'cannot finish'}` : `depends on ${name(d)}: ${f.eta.detail}`
+          blockedBy = f.eta.reason === 'unreachable' ? `depends on ${name(d)}, which ${d.status === 'failed' ? 'failed' : d.status === 'canceled' ? 'was canceled' : isEnded(d) ? `ended ${d.outcome ?? d.status}` : 'cannot finish'}` : `depends on ${name(d)}: ${f.eta.detail}`
           break
         }
         if (f.eta.kind === 'range' && f.eta.hi >= hi) {
@@ -791,11 +808,11 @@ export function criticalPath(cards: readonly Card[], perf: RoutecraftPerf, now: 
   for (const c of cards) {
     const f = finish(c)
     perCard[c.id] = f.eta
-    if (isSuccess(c) || c.status === 'failed' || c.status === 'canceled') continue
+    if (isEnded(c)) continue
     if (f.eta.kind === 'none') firstNone = firstNone ?? f.eta
     else if (f.eta.kind === 'range' && (!best || best.eta.kind !== 'range' || f.eta.hi > best.eta.hi)) best = f
   }
-  const pendingWork = cards.some(c => !isSuccess(c) && c.status !== 'failed' && c.status !== 'canceled')
+  const pendingWork = cards.some(c => !isEnded(c))
   if (!pendingWork) return { overall: { kind: 'done' }, chain: [], perCard }
   if (firstNone) return { overall: firstNone, chain: [], perCard }
   return { overall: best?.eta ?? { kind: 'none', reason: 'insufficient', detail: 'no data' }, chain: best?.chain ?? [], perCard }
