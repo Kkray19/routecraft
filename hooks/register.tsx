@@ -643,6 +643,18 @@ function createdTaskId(result: unknown): string | undefined {
   return typeof r === 'string' ? /[Tt]ask\s+#?([\w-]+)/.exec(r)?.[1] : undefined
 }
 
+/** The pane's "Run" box: the same as `/route run <task>`, for surfaces where typing a slash command is not an option. */
+async function runFromPane($: $, text: string) {
+  const task = clean(text, 2000)
+  if (!task) return
+  try {
+    const out = await runCommand($, `run ${task}`)
+    await update($, noticeA, () => (out.split('\n')[0] ?? '').slice(0, 160) || null)
+  } catch (err) {
+    await update($, noticeA, () => `Not started: ${String(err).slice(0, 120)}`)
+  }
+}
+
 async function toggleCard($: $, id: string) {
   await update($, expandedA, list => (list.includes(id) ? list.filter(x => x !== id) : [...list, id].slice(-30)))
 }
@@ -964,6 +976,7 @@ export const register: Register = on => {
         }))
       }
       await update($, pendingA, () => null)
+      await update($, noticeA, () => null)
       if (mode !== 'off') {
         if (pending?.orchestrated && pending.planNodes && pending.planNodes.length > 0) {
           const wf = newWorkflow({ id: e.turnId, title: pending.title ?? 'run', category: pending.taskCategory, orchestrated: true, now, turnId: e.turnId, nodes: pending.planNodes, model: pending.sendModel })
@@ -1318,7 +1331,11 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button } = $.ui.resolve(e)
+    const table = $.ui.resolve(e)
+    const { Box, Text, Button } = table
+    // The phone surface has no text field; there the slash command and the buttons remain.
+    const Input = 'Input' in table ? table.Input : undefined
+    const notice = await read($, noticeA)
     const cfg = await loadConfig($)
     const mode = (await read($, modeA)) as RoutecraftMode
     const active = await read($, activeA)
@@ -1349,6 +1366,8 @@ export const register: Register = on => {
     )
     return (
       <Box flexDirection="column">
+        {Input ? <Input key="rc-run" label="Run: " placeholder="describe a task; helpers are planned and tracked here" submitLabel="run" onSubmit={(text: string) => void runFromPane($, text)} /> : null}
+        {notice ? <Text color="warning" wrap="wrap">{notice}</Text> : null}
         <Box flexDirection="row" flexWrap="wrap" gap={1}>
           {section('Progress')}
           <Button key="rc-expand-all" label="Expand" plain onPress={() => void update($, expandedA, () => allCards.map(c => c.id).slice(0, 30))} />

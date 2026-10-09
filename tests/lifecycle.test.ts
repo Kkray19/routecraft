@@ -554,6 +554,34 @@ describe('local refresh, off mode, narrow layouts', () => {
     }
   })
 
+  it("the pane's Run box starts a routed, planned run without any slash command", async ($, on) => {
+    const w = world()
+    const clock = stub(on, w)
+    await boot($)
+    const task = 'Find the root cause of the intermittent deadlock and fix it'
+    for (const surface of ['terminal', 'desktop'] as const) {
+      const ui = await $.ui.mount({ ...PANE(80), surface } as any)
+      expect(await ui.find({ type: 'Input', key: 'rc-run' })).toBeDefined()
+      await ui.input({ key: 'rc-run', text: `  ${task}  ` })
+      await clock.advance(1)
+      expect(w.prompts.at(-1)?.text.startsWith(task)).toBe(true)
+      const pending = await state($, 'pending')
+      expect(pending).toMatchObject({ orchestrated: true, category: 'deep' })
+      expect(pending.planNodes.map((n: any) => n.role)).toEqual(['scout', 'scout', 'builder', 'reviewer'])
+      expect(await ui.find({ type: 'Text', text: /Routing this task \(deep/ })).toBeDefined()
+      await ui.unmount()
+      await $.turn.start({ text: 'x', turnId: `pane-${surface}` })
+      await $.turn.complete({ turnId: `pane-${surface}`, answer: 'x', durationMs: 1, isAborted: false, reason: 'answer' })
+      await clock.advance(sec(10))
+    }
+    // an empty submission starts nothing
+    const before = w.prompts.length
+    const ui = await $.ui.mount({ ...PANE(80), surface: 'desktop' } as any)
+    await ui.input({ key: 'rc-run', text: '   ' })
+    await clock.advance(1)
+    expect(w.prompts.length).toBe(before)
+  })
+
   it('the band carries the workflow segment only while a workflow is running', async ($, on) => {
     const w = world()
     const clock = stub(on, w)

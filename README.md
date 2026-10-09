@@ -62,7 +62,7 @@ An unavailable model means one of these: blocked by settings, a `--probe` verdic
 
 ## Progress dashboard
 
-`/route pane` (opened automatically by `/route run`) leads with a **workflow summary** and one **card per task**: the main session, every helper, and every planned task that has not started yet. Tap a card's `▸` to expand it (`Expand` / `Collapse` for all). `/route progress` prints the same thing as text; `/route progress json` as data.
+`/route pane` (opened automatically by `/route run`) starts with a **Run box**: type a task and press Enter to do exactly what `/route run <task>` does, with no slash command (use this in the Desktop app; the phone surface has no text field). It then leads with a **workflow summary** and one **card per task**: the main session, every helper, and every planned task that has not started yet. Tap a card's `▸` to expand it (`Expand` / `Collapse` for all). `/route progress` prints the same thing as text; `/route progress json` as data.
 
 Each card shows the task, its model, its **status** and **phase**, **elapsed** time, **time since the last observed activity** (and the tool it is inside, if any), a **progress bar with its basis written next to it**, a **remaining-time range** when one is justified, and on expansion its dependencies, waits, blocks, retries, scope changes, the evidence behind its status, and its final report.
 
@@ -166,5 +166,6 @@ The durable source is `~/Developer/routecraft` (a git repository). A Claude Code
 - The Agent tool resolves aliases on its own table (live: `haiku` → `claude-haiku-4-5-20251001`). Helpers therefore get a confirmed full id when one exists, and subagent answers never teach the resolver.
 - Desktop surface: the band and pane trees validate for `desktop` in tests, but a live Desktop render has not been verified.
 - Progress: helpers must follow the reporting instruction for milestones to appear; some end with none (shown as `completion unknown`, or `ended early`). Agents started by the `Workflow` tool carry ids the runtime does not list and are not tracked. An agent that started before the mod loaded is seen only from its `SubagentStart`/activity onward.
+- Desktop app: `/route pane` ran from the message box, but a later `/route run …` typed there never reached the session (its record shows only `/route pane`), and the app showed "/route isn't a command here". Whether that is the app's slash-command handling or something else was not isolated; the pane's Run box avoids the question.
 - A small inline pane shows only its first rows, so live cards are listed before waiting and finished ones; widen the terminal (or dock the pane in fullscreen) to see more. Desktop's own pane rendering is covered by the test kit but has not been seen live.
 - Cross-session messaging is not used.
