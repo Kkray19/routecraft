@@ -164,8 +164,7 @@ The durable source is `~/Developer/routecraft` (a git repository). A Claude Code
 - Scout and Reviewer keep `Bash` for read-only inspection. Their read-only promise for shell commands rests on their instructions and your native permission rules.
 - A `/model` lock is detected only for changes made during the session. A model chosen at launch is the baseline.
 - The Agent tool resolves aliases on its own table (live: `haiku` → `claude-haiku-4-5-20251001`). Helpers therefore get a confirmed full id when one exists, and subagent answers never teach the resolver.
-- Desktop surface: the band and pane trees validate for `desktop` in tests, but a live Desktop render has not been verified.
 - Progress: helpers must follow the reporting instruction for milestones to appear; some end with none (shown as `completion unknown`, or `ended early`). Agents started by the `Workflow` tool carry ids the runtime does not list and are not tracked. An agent that started before the mod loaded is seen only from its `SubagentStart`/activity onward.
 - Desktop app: `/route pane` ran from the message box, but a later `/route run …` typed there never reached the session (its record shows only `/route pane`), and the app showed "/route isn't a command here". Whether that is the app's slash-command handling or something else was not isolated; the pane's Run box avoids the question.
-- A small inline pane shows only its first rows, so live cards are listed before waiting and finished ones; widen the terminal (or dock the pane in fullscreen) to see more. Desktop's own pane rendering is covered by the test kit but has not been seen live.
+- A small inline pane shows only its first rows, so live cards are listed before waiting and finished ones; widen the terminal (or dock the pane in fullscreen) to see more. In the Desktop app the pane docks as a side panel and has been seen updating live (cards, milestones, activity, usage).
 - Cross-session messaging is not used.
