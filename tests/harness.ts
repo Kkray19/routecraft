@@ -31,6 +31,10 @@ export type World = {
   agentList: { id: string; status: string }[]
   toolsRegistered: string[]
   toolResult: unknown
+  /** What the session reports as its context size (default 4,000). */
+  contextTokens?: number
+  /** Input tokens each model request reports (default 100). */
+  requestInput?: number
 }
 
 export const RESOLVE: Record<string, string> = { haiku: 'claude-haiku-5-5', sonnet: 'claude-sonnet-5-5', opus: 'claude-opus-5-5' }
@@ -98,7 +102,7 @@ export function stub(on: any, w: World) {
   on('session.model', () => (w.denySessionModel ? { deny: 'unavailable in this test' } : { value: w.sessionModel }))
   on('session.id', () => ({ value: 'sess-1' }))
   on('session.usage', () => ({
-    value: { startedAt: 0, context: { window: 200_000, tokens: 4_000, percent: 2 }, rateLimits: [{ kind: 'five_hour', percentUsed: 12 }], cost: { usd: 0.42 } },
+    value: { startedAt: 0, context: { window: 200_000, tokens: w.contextTokens ?? 4_000, percent: 2 }, rateLimits: [{ kind: 'five_hour', percentUsed: 12 }], cost: { usd: 0.42 } },
   }))
   on('ui.log', ($: any, e: any) => {
     w.logs.push(e.text)
@@ -151,7 +155,7 @@ export function stub(on: any, w: World) {
       yield { kind: 'text', index: 0, text: 'ok' }
       if (w.failAfterChunk.has(e.model)) throw new Error('stream broke')
       yield { kind: 'text', index: 0, text: ' done' }
-      return { turnId: e.turnId, index: e.index, answer: 'ok done', toolUses: [], stopReason: 'end_turn', usage: USAGE(resolveModel(e.model)) }
+      return { turnId: e.turnId, index: e.index, answer: 'ok done', toolUses: [], stopReason: 'end_turn', usage: { ...USAGE(resolveModel(e.model)), input_tokens: w.requestInput ?? 100 } }
     } finally {
       w.closed += 1
     }

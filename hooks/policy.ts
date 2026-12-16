@@ -9,9 +9,12 @@ import type {
   RoutecraftModelStatus,
   RoutecraftRole,
 } from '../types'
+import type { CacheMap, TurnShape } from './cache'
+import { cacheCheck, newestServed, verdictLine } from './cache'
 import type { Family, RouterConfig } from './config'
 import { familyOf, tierOf } from './config'
 import type { Analysis } from './text'
+import { priceFor } from './pricing'
 import { analyze, hit, isContinuation } from './text'
 
 type Rule = readonly [label: string, re: RegExp]
@@ -248,6 +251,10 @@ export type RouteContext = {
   models: readonly RoutecraftModelStatus[]
   policy: ModelPolicy
   contextTokens?: number
+  /** When each model last served this conversation, and how much prompt it held. */
+  cache?: CacheMap
+  /** Requests per turn and output per request, measured from this session when it can be. */
+  turnShape?: TurnShape
 }
 
 export type Decision = {
@@ -367,13 +374,35 @@ export function decide(text: string, ctx: RouteContext): Decision {
 
   // Switching models re-caches the conversation; do not churn without cause.
   const isLockOrExplicit = explicit || reasons.includes('ROUTE_LOCK')
-  if (!isLockOrExplicit && category !== 'continuation' && prevLive?.model && familyOf(prevLive.model) !== familyOf(target)) {
-    const isDowngrade = tierOf(target) < tierOf(prevLive.model)
-    if (isDowngrade && (ctx.contextTokens ?? 0) > ctx.config.cacheStickyTokens) {
-      reasons.push('CACHE_STICKY')
-      explain.push(`Keeps ${prevLive.model}: ${ctx.contextTokens} context tokens would be re-cached by a downgrade (threshold ${ctx.config.cacheStickyTokens}).`)
-      target = prevLive.model
-    } else if (confidence < 0.7) {
+  if (!isLockOrExplicit && category !== 'continuation') {
+    // The model the conversation is warm on: the active route, else whoever served last inside the TTL, else the session's.
+    const current = prevLive?.model ?? newestServed(ctx.cache, ctx.now, ctx.config.cacheTtl) ?? ctx.sessionModel
+    // Only a downgrade is checked: an upgrade for quality is never blocked by cache cost.
+    if (current && familyOf(current) !== familyOf(target) && tierOf(target) < tierOf(current)) {
+      const verdict = cacheCheck({
+        current,
+        candidate: target,
+        now: ctx.now,
+        ttl: ctx.config.cacheTtl,
+        cache: ctx.cache,
+        prefixTokens: ctx.contextTokens ?? 0,
+        promptTokens: Math.ceil(text.length / 4),
+        shape: ctx.turnShape,
+      })
+      if (verdict) {
+        explain.push(verdictLine(verdict))
+        if (verdict.keepCurrent) {
+          reasons.push('CACHE_COST')
+          target = current
+        }
+      } else if ((ctx.contextTokens ?? 0) > ctx.config.cacheStickyTokens) {
+        // No price row for one of the two models: the old fixed threshold, said as such.
+        reasons.push('CACHE_STICKY')
+        explain.push(`Keeps ${current}: no price known for ${priceFor(current) ? target : current}, so the fixed threshold applies, and ${ctx.contextTokens} context tokens would be re-cached by a downgrade (threshold ${ctx.config.cacheStickyTokens}).`)
+        target = current
+      }
+    }
+    if (prevLive?.model && familyOf(prevLive.model) !== familyOf(target) && confidence < 0.7) {
       reasons.push('STICKY_LOW_CONFIDENCE')
       explain.push(`Keeps ${prevLive.model}: confidence ${confidence.toFixed(2)} is too low to justify a model switch.`)
       target = prevLive.model

@@ -64,6 +64,7 @@ import {
   toolStarted,
   workflowSummary,
 } from './progress'
+import { recordServed, turnShapeOf } from './cache'
 import { ZERO, add, addByModel, fmtUsage, fromApi, turnUsage } from './usage'
 
 const modeA = atom({ plugin: 'routecraft', key: 'mode' } as const, 'balanced')
@@ -109,7 +110,7 @@ async function loadConfig($: $): Promise<RouterConfig> {
 
 async function saveConfig($: $, patch: Partial<RouterConfig>): Promise<RouterConfig> {
   const cfg = { ...(await loadConfig($)), ...patch }
-  await $.store.set('config', { mode: cfg.mode, roles: cfg.roles, minConfidence: cfg.minConfidence, cacheStickyTokens: cfg.cacheStickyTokens, maxSkills: cfg.maxSkills, maxHelpers: cfg.maxHelpers, allowNested: cfg.allowNested, capAllAgents: cfg.capAllAgents, historyLimit: cfg.historyLimit })
+  await $.store.set('config', { mode: cfg.mode, roles: cfg.roles, minConfidence: cfg.minConfidence, cacheStickyTokens: cfg.cacheStickyTokens, cacheTtl: cfg.cacheTtl, maxSkills: cfg.maxSkills, maxHelpers: cfg.maxHelpers, allowNested: cfg.allowNested, capAllAgents: cfg.capAllAgents, historyLimit: cfg.historyLimit })
   return cfg
 }
 
@@ -144,6 +145,7 @@ async function refreshUsage($: $) {
     const now = await $.clock.now()
     await update($, usageA, prev => ({
       byModel: prev?.byModel ?? {},
+      ...(prev?.cache ? { cache: prev.cache } : {}),
       contextPercent: u.context.percent,
       contextTokens: u.context.tokens,
       contextWindow: u.context.window,
@@ -299,7 +301,8 @@ async function routeContext($: $) {
       prev = null
     }
   }
-  return { cfg, ctx: { mode, config: cfg, now, prev, sessionModel, lock, models, policy, contextTokens: usage?.contextTokens }, active }
+  const recent = await read($, recentA)
+  return { cfg, ctx: { mode, config: cfg, now, prev, sessionModel, lock, models, policy, contextTokens: usage?.contextTokens, cache: usage?.cache, turnShape: turnShapeOf(usage, recent) }, active }
 }
 
 async function detectUserLock($: $) {
@@ -724,6 +727,12 @@ async function runCommand($: $, args: string): Promise<string> {
       await setMode($, m as RoutecraftMode)
       return m === 'off' ? 'RouteCraft is off: prompts and model requests pass through unchanged and no helpers start.' : `RouteCraft mode: ${m}.`
     }
+    case 'cache': {
+      const t = restParts[0]?.toLowerCase()
+      if (t !== '5m' && t !== '1h') return `Usage: /${CMD} cache 5m|1h (now ${cfg.cacheTtl}). The cache TTL you write with: it sets how long a model's prefix counts as warm and which cache-write rate the cost check uses.`
+      await saveConfig($, { cacheTtl: t })
+      return `Cache TTL: ${t}. A model's prefix counts as warm for ${t === '1h' ? '1 hour' : '5 minutes'} after it last served; the cost check prices cache writes at the ${t} rate.`
+    }
     case 'model': {
       const m = restParts[0]
       if (!m) return `Usage: /${CMD} model auto|<alias or id>. Current override: ${lockLabel(await read($, lockA))}`
@@ -1066,6 +1075,11 @@ export const register: Register = on => {
       if (answered && e.agentId === undefined) await applyToActor($, undefined, t => ({ ...noteActivity(t, now, 'model response'), model: answered }))
       if (answered) {
         await update($, usageA, v => addByModel(v, answered, u, now))
+        // Main-loop answers only: a subagent's conversation has its own cache, not this one's.
+        if (e.agentId === undefined) {
+          const held = u.input + u.cacheRead + u.cacheWrite
+          await update($, usageA, v => (v ? { ...v, cache: recordServed(v.cache, answered, held, now) } : v))
+        }
         // Only main-loop answers teach the resolver: subagents may run on the Agent tool's own alias table.
         if (e.agentId === undefined) await rememberId($, answered)
       }

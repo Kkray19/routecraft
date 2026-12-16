@@ -2,7 +2,7 @@
 
 A Claude Code mod that picks an available model for each turn, matches the skills you actually have installed, and keeps helper agents bounded. It shows what it chose and why, in a band above the prompt, in a pane, and through `/route`.
 
-Built against Claude Code 2.1.293's installed Mods declarations. Tests and live smoke runs used CLI 2.1.292, and the suite was re-run after the CLI auto-updated to 2.1.294 (102/102 passing).
+Built against Claude Code 2.1.293's installed Mods declarations. Tests and live smoke runs used CLI 2.1.292, and the suite was re-run after the CLI auto-updated to 2.1.294. It now has 213 tests, all passing.
 
 ## What happens automatically
 
@@ -33,6 +33,7 @@ When a prompt you typed is submitted (and mode isn't `off`):
 /route status                     active policy, model, skills, helpers, usage
 /route explain <task>             dry run: no turn, model call, helper, or setting change
 /route mode balanced|economy|quality|off
+/route cache 5m|1h               the prompt-cache TTL the cost check assumes (default 5m)
 /route model auto|<alias or id>   set or release a RouteCraft lock
 /route skills                     installed / disabled / recommended-but-missing
 /route refresh [--probe]          rescan; --probe makes one 5-token request per role
@@ -58,7 +59,7 @@ An unavailable model means one of these: blocked by settings, a `--probe` verdic
 - If a routed request fails before any content streams, it is retried **once** on the engine's original model. Envelope chunks are held until content arrives, so a failed attempt draws no error. Verified live with a nonexistent id. That alias is then skipped for the rest of the session. A request that already streamed is never replayed. Tools aren't touched, so no edit or shell command is rerun.
 - A hook that errors before calling `next` falls through to normal Claude Code behavior. Bookkeeping after `next` is wrapped, so the continuation is never called twice.
 - Native permission checks are untouched. RouteCraft observes tool calls (which tool, when, and the results of `Skill`, `TodoWrite` and the task tools) and passes every one on to the native check unchanged; it answers only its own `mcp__routecraft__progress` tool, and never retries or replays a call.
-- When a downgrade would re-cache more than 80k context tokens, the current model is kept (`CACHE_STICKY`). A low-confidence switch is also held back.
+- A downgrade is kept off when it would not save money after the new model's cold cache (`CACHE_COST`, see **Cache-aware downgrades**). A low-confidence switch is also held back.
 
 ## Progress dashboard
 
@@ -118,6 +119,50 @@ Shown only from **comparable completed runs on this machine**: the same role and
 
 Refreshing is local: a one-second timer redraws the pane while something is live, and the runtime list is polled every five seconds. Neither calls a model.
 
+## Cache-aware downgrades
+
+Switching to a cheaper model is not free: that model has not read this conversation, so its prefix is cold and the first request pays a cache write, while the current model's prefix may still be warm and cost only a cache read. Before a **downgrade**, RouteCraft estimates this turn both ways and switches only if the cheaper model comes out cheaper.
+
+**What is tracked.** After every main-loop answer, `usage.cache[family]` records when that model last served this conversation and the prompt it held (input + cache reads + cache writes of that request). Subagent answers are not recorded: they have their own conversations. A prefix is **warm** if its model served within the cache TTL (5 minutes by default; `/route cache 1h` for the 1-hour TTL, which also prices cache writes at the 1-hour rate). Each request refreshes the TTL, so the last request is what counts. This state is per session and cleared with it.
+
+**The estimate (`hooks/cache.ts`).** For each of the two models, one turn costs:
+
+| Part | Priced at |
+|---|---|
+| First request's prefix | cache read if warm, cache write if cold |
+| The new prompt (about 4 characters per token) | cache write |
+| Each later request in the turn | cache read of prefix + prompt |
+| Output | output rate × requests × output per request |
+
+Requests per turn and output per request are the session's own averages (last 10 turns; every request seen) once there are enough of them (3 turns, 3 requests). Until then they are **assumed** (3 requests, 600 output tokens) and the explanation says so. Output counts because it is often the larger difference: at 150k tokens of context, a cold Haiku turn can cost less than a warm Opus one purely on output price.
+
+**Decision.** Only downgrades are checked. If the estimate says the cheaper model is not cheaper, the current model stays (`CACHE_COST`). Everything decided earlier is untouched and never reaches this check: a model you name, a `/route model` lock, a `/model` lock, "continue"-style prompts, and the low-confidence hold. An upgrade for quality (for example to Opus for architecture work) is never blocked. `/route explain`, `/route status` and `/route history` show the reason (the band shows only the route), for example:
+
+```
+Stayed on Sonnet: warm cache, switching to Haiku would not be cheaper — estimated this turn: Sonnet $0.063 vs Haiku $0.113 (150k-token prefix; assumed 3 requests and 600 output tokens per request).
+```
+
+**Where it flips.** With the assumed shape (3 requests, 600 output tokens per request), a warm current model and a cold cheaper one, the check keeps the current model once the context passes about:
+
+| Downgrade | 5m TTL | 1h TTL |
+|---|---|---|
+| Opus → Sonnet | 8.8k tokens | 5.3k |
+| Opus → Haiku | 252k | 100k |
+| Sonnet → Haiku | 100k | 100k |
+| Fable → Opus | 7.8k | 4.8k |
+
+These come straight from the price table and the assumed shape, not from measured runs. They show where the rule bites, not what it saves. The 100k figures are Haiku 5.5's price tier boundary. The rest of the table is arithmetic you can reproduce from `hooks/pricing.ts`. Measured turn shapes move the numbers, and the explanation line always shows the two estimates it compared.
+
+**Prices** live in one table, `hooks/pricing.ts`, copied from [the published pricing page](https://platform.claude.com/docs/en/about-claude/pricing) as of 2026-12-16 (`PRICES_CHECKED`). They change: re-check the page and update that date when you edit the table. Cache reads are not a flat fraction of input (0.05x on Opus and Sonnet 5.5, 0.1x on Haiku 5.5), and Haiku 5.5 costs more above 100k prompt tokens, so each row is explicit. A model with no row (an older version id, for example) is never priced: the check falls back to the old fixed rule, which keeps the current model when more than `cacheStickyTokens` (80k) tokens of context would be re-cached, and the explanation says no price was known.
+
+**Limits.**
+- It looks at one turn. A switch that would pay off across a long task is not credited, so the check leans toward staying.
+- It assumes each model's cache is its own: the pricing page does not say whether a cache written by one model can be read by another.
+- With no cache record yet (the mod just loaded, or a resumed session), the current model is assumed warm and the explanation says so.
+- The usage the engine reports does not say which TTL a write used, so the TTL is the configured one, not an observation.
+- Output length is taken to be the same on either model. A model that answers more verbosely would cost more than estimated.
+- Estimated dollars are list-price estimates for comparing two options, not your bill, and no savings are claimed: the cost check is not measured against a baseline.
+
 ## Usage figures
 
 - **Per-request tokens and the responding model** come from what the API reports. They're summed once per request. A turn's aggregate is used only when no request was seen.
@@ -132,7 +177,7 @@ Refreshing is local: a one-second timer redraws the pane while something is live
 
 ## Configuration
 
-Mode is set with `/route mode`. Roles and limits live in the stored `config` object, sanitized on every read; see `hooks/config.ts` for defaults: `haiku` / `sonnet` / `opus`, max 3 skills, max 2 helpers, nesting off, `capAllAgents` off.
+Mode is set with `/route mode` and the cache TTL with `/route cache`. Roles and limits live in the stored `config` object, sanitized on every read; see `hooks/config.ts` for defaults: `haiku` / `sonnet` / `opus`, cache TTL `5m`, max 3 skills, max 2 helpers, nesting off, `capAllAgents` off.
 
 ## Develop, test, load
 

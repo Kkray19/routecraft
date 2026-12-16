@@ -1,4 +1,5 @@
 import type { RoutecraftMode, RoutecraftRole } from '../types'
+import type { CacheTtl } from './cache'
 
 export type RouterConfig = {
   mode: RoutecraftMode
@@ -6,8 +7,10 @@ export type RouterConfig = {
   roles: Record<RoutecraftRole, string>
   /** Below this confidence Balanced keeps the current model rather than switch. */
   minConfidence: number
-  /** Past this many context tokens a downgrade is held back: a model switch re-caches the prefix. */
+  /** Fallback only: past this many context tokens a downgrade is held back when a model has no price row to compare. */
   cacheStickyTokens: number
+  /** How long a model's prompt cache stays warm after it last served: the 5-minute TTL (default) or the 1-hour one. Also picks the cache-write rate. */
+  cacheTtl: CacheTtl
   /** A continuation older than this starts over as a new task. */
   continuationTtlMs: number
   maxSkills: number
@@ -24,6 +27,7 @@ export const DEFAULT_CONFIG: RouterConfig = {
   roles: { light: 'haiku', engineering: 'sonnet', deep: 'opus' },
   minConfidence: 0.55,
   cacheStickyTokens: 80_000,
+  cacheTtl: '5m',
   continuationTtlMs: 2 * 60 * 60 * 1000,
   maxSkills: 3,
   maxHelpers: 2,
@@ -71,6 +75,7 @@ export function sanitizeConfig(raw: unknown): RouterConfig {
   num('maxSkills', 0, 6)
   num('maxHelpers', 0, 4)
   num('historyLimit', 5, 200)
+  if (r.cacheTtl === '5m' || r.cacheTtl === '1h') c.cacheTtl = r.cacheTtl
   if (typeof r.allowNested === 'boolean') c.allowNested = r.allowNested
   if (typeof r.capAllAgents === 'boolean') c.capAllAgents = r.capAllAgents
   return c

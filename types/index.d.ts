@@ -226,6 +226,8 @@ export type RoutecraftUsageView = {
   rateLimits: { kind: string; percentUsed: number; resetsAt?: string }[]
   costLedgerUsd?: number
   byModel: Record<string, RoutecraftStepUsage & { requests: number }>
+  /** Per model family: when it last answered a main-loop request and the prompt it held (cache.ts). */
+  cache?: Partial<Record<'haiku' | 'sonnet' | 'opus' | 'fable', { at: number; tokens: number; model?: string }>>
   measuredAt: number
 }
 

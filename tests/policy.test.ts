@@ -126,11 +126,106 @@ describe('acceptance', () => {
     expect(decide('Refactor the payment handler', ctx({ mode: 'quality' })).model).toBe('opus')
   })
 
-  test('cache stickiness holds back a downgrade in a long conversation', () => {
-    const prev = { taskCategory: 'deep' as const, role: 'deep' as const, model: 'opus', at: 999_000 }
-    const d = decide('Sort these imports alphabetically', ctx({ prev, contextTokens: 150_000 }))
-    expect(d.model).toBe('opus')
-    expect(d.reasons).toContain('CACHE_STICKY')
+  describe('cache-aware downgrade check', () => {
+    const NOW = 1_000_000
+    const SORT = 'Sort these imports alphabetically'
+    const prevSonnet = { taskCategory: 'engineering' as const, role: 'engineering' as const, model: 'sonnet', at: NOW - 60_000 }
+    const warmSonnet = (tokens: number, ageMs = 60_000) => ({ sonnet: { at: NOW - ageMs, tokens } })
+
+    test('warm current model + cold cheaper model on a long context: stays, and says why', () => {
+      const d = decide(SORT, ctx({ now: NOW, prev: prevSonnet, contextTokens: 150_000, cache: warmSonnet(150_000) }))
+      expect(d.model).toBe('sonnet')
+      expect(d.reasons).toContain('CACHE_COST')
+      expect(d.explain.join(' ')).toMatch(/Stayed on Sonnet: warm cache, switching to Haiku would not be cheaper/)
+    })
+
+    test('short context: the cold write is small, so the cheaper model wins', () => {
+      const d = decide(SORT, ctx({ now: NOW, prev: prevSonnet, contextTokens: 5_000, cache: warmSonnet(5_000) }))
+      expect(d.model).toBe('haiku')
+      expect(d.reasons).not.toContain('CACHE_COST')
+    })
+
+    test('expired TTL: the current prefix is cold too, so the cheaper model wins', () => {
+      const d = decide(SORT, ctx({ now: NOW, prev: prevSonnet, contextTokens: 150_000, cache: warmSonnet(150_000, 10 * 60_000) }))
+      expect(d.model).toBe('haiku')
+      expect(d.reasons).not.toContain('CACHE_COST')
+    })
+
+    test('the 1-hour TTL keeps a ten-minute-old prefix warm; the 5-minute TTL does not', () => {
+      const old = warmSonnet(150_000, 10 * 60_000)
+      const oneHour = decide(SORT, ctx({ now: NOW, config: { ...DEFAULT_CONFIG, cacheTtl: '1h' }, prev: prevSonnet, contextTokens: 150_000, cache: old }))
+      expect(oneHour.model).toBe('sonnet')
+      expect(oneHour.reasons).toContain('CACHE_COST')
+      const fiveMin = decide(SORT, ctx({ now: NOW, prev: prevSonnet, contextTokens: 150_000, cache: old }))
+      expect(fiveMin.model).toBe('haiku')
+    })
+
+    test('a model named in the prompt is always honored, warm cache or not', () => {
+      const d = decide('Use haiku for this: sort these imports alphabetically', ctx({ now: NOW, prev: prevSonnet, contextTokens: 150_000, cache: warmSonnet(150_000) }))
+      expect(d.model).toBe('haiku')
+      expect(d.reasons).toContain('EXPLICIT_REQUEST')
+      expect(d.reasons).not.toContain('CACHE_COST')
+    })
+
+    test('a route lock is honored too', () => {
+      const lock = { source: 'route' as const, model: 'haiku', since: NOW - 1000 }
+      const d = decide(SORT, ctx({ now: NOW, lock, prev: prevSonnet, contextTokens: 150_000, cache: warmSonnet(150_000) }))
+      expect(d.model).toBe('haiku')
+    })
+
+    test('an upgrade for quality is never blocked by cache cost', () => {
+      const prevHaiku = { taskCategory: 'routine' as const, role: 'light' as const, model: 'haiku', at: NOW - 60_000 }
+      const d = decide('Design a new system architecture for event sourcing across services', ctx({ now: NOW, prev: prevHaiku, contextTokens: 150_000, cache: { haiku: { at: NOW - 30_000, tokens: 150_000 } } }))
+      expect(d.model).toBe('opus')
+      expect(d.reasons).not.toContain('CACHE_COST')
+    })
+
+    test('"continue" stays on the active route without any cache check', () => {
+      const d = decide('continue', ctx({ now: NOW, prev: prevSonnet, contextTokens: 150_000, cache: warmSonnet(150_000) }))
+      expect(d.model).toBe('sonnet')
+      expect(d.reasons).toContain('CONTINUATION')
+    })
+
+    test('a model with no price row falls back to the fixed threshold, and says so', () => {
+      const prevOld = { ...prevSonnet, model: 'claude-sonnet-4-5-20250929' }
+      const d = decide(SORT, ctx({ now: NOW, prev: prevOld, contextTokens: 150_000 }))
+      expect(d.model).toBe('claude-sonnet-4-5-20250929')
+      expect(d.reasons).toContain('CACHE_STICKY')
+      expect(d.explain.join(' ')).toMatch(/no price known/)
+    })
+
+    test('no cache record yet: the current model is assumed warm, and the line says so', () => {
+      const d = decide(SORT, ctx({ now: NOW, prev: prevSonnet, contextTokens: 150_000 }))
+      expect(d.model).toBe('sonnet')
+      expect(d.explain.join(' ')).toMatch(/no cache record yet, Sonnet assumed warm/)
+    })
+
+    test('a warm cheaper model that holds only a small prefix still pays to catch up on a long context', () => {
+      const cache = { ...warmSonnet(150_000), haiku: { at: NOW - 30_000, tokens: 5_000 } }
+      const d = decide(SORT, ctx({ now: NOW, prev: prevSonnet, contextTokens: 150_000, cache }))
+      expect(d.model).toBe('sonnet')
+      expect(d.reasons).toContain('CACHE_COST')
+    })
+
+    test('with no active route on record, the model that served last inside the TTL counts as current', () => {
+      const d = decide(SORT, ctx({ now: NOW, prev: null, contextTokens: 150_000, cache: warmSonnet(150_000) }))
+      expect(d.model).toBe('sonnet')
+      expect(d.reasons).toContain('CACHE_COST')
+    })
+
+    test('with no route and no record at all, the session model is the one assumed warm', () => {
+      const d = decide(SORT, ctx({ now: NOW, prev: null, sessionModel: 'claude-sonnet-5-5', contextTokens: 150_000 }))
+      expect(d.model).toBe('claude-sonnet-5-5')
+      expect(d.reasons).toContain('CACHE_COST')
+      expect(d.explain.join(' ')).toMatch(/no cache record yet, Sonnet assumed warm/)
+    })
+
+    test('a large downgrade can still pay off: Opus output costs enough that a cold Haiku turn is cheaper', () => {
+      const prevOpus = { taskCategory: 'deep' as const, role: 'deep' as const, model: 'opus', at: NOW - 60_000 }
+      const d = decide(SORT, ctx({ now: NOW, prev: prevOpus, contextTokens: 150_000, cache: { opus: { at: NOW - 60_000, tokens: 150_000 } } }))
+      expect(d.model).toBe('haiku')
+      expect(d.explain.join(' ')).toMatch(/is cheaper even after its cold-cache write/)
+    })
   })
 
   test('low confidence keeps the current model', () => {

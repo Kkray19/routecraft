@@ -254,6 +254,7 @@ export const HELP = (c: string) =>
     `/${c} explain <task> — side-effect-free proposed route`,
     `/${c} mode balanced|economy|quality|off`,
     `/${c} model auto|<alias or id> — set or release a manual lock`,
+    `/${c} cache 5m|1h — the prompt-cache TTL the cost check assumes`,
     `/${c} skills — installed inventory · /${c} refresh [--probe] — rescan (probe makes one tiny request per role)`,
     `/${c} run <task> — run through routing with bounded delegation`,
     `/${c} progress [json|last|samples] — workflow and agent progress, evidence-based; /${c} history [--all] · /${c} reset [--all] · /${c} pane`,

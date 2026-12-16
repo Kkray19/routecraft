@@ -340,6 +340,42 @@ describe('state, usage and resilience', () => {
     expect(JSON.stringify(w.store.get('history:sess-1'))).not.toMatch(/pagination/)
   })
 
+  it('15b. each main-loop answer records which model served and how much prompt it held', async ($, on) => {
+    const w = world()
+    stub(on, w)
+    await boot($)
+    await turn($, 'Implement pagination for the users endpoint', 't1', 2)
+    const usage = await state($, 'usage')
+    // input 100 + cache read 50 + cache write 5 per request, the last request's prompt.
+    expect(usage.cache.sonnet.tokens).toBe(155)
+    expect(typeof usage.cache.sonnet.at).toBe('number')
+    expect(usage.cache.haiku).toBeUndefined()
+  })
+
+  it('15d. the recorded cache reaches the routing decision: warm keeps Sonnet, an expired TTL lets Haiku in', async ($, on) => {
+    const w = world({ contextTokens: 150_000, requestInput: 150_000 })
+    const clock = stub(on, w)
+    await boot($)
+    await turn($, 'Implement pagination for the users endpoint', 't1')
+    const warm = await run($, 'explain Sort these imports alphabetically')
+    expect(warm).toMatch(/Stayed on Sonnet: warm cache, switching to Haiku would not be cheaper/)
+    expect(warm).not.toMatch(/no cache record/)
+    await clock.advance(6 * 60_000)
+    const expired = await run($, 'explain Sort these imports alphabetically')
+    expect(expired).toMatch(/Switching to Haiku is cheaper/)
+    expect(expired).not.toMatch(/Stayed on Sonnet/)
+  })
+
+  it('15c. /route cache sets the TTL, rejects anything else, and the status of routing is unchanged', async ($, on) => {
+    const w = world()
+    stub(on, w)
+    await boot($)
+    expect(await run($, 'cache')).toMatch(/Usage: \/route cache 5m\|1h \(now 5m\)/)
+    expect(await run($, 'cache 10m')).toMatch(/Usage/)
+    expect(await run($, 'cache 1h')).toMatch(/Cache TTL: 1h/)
+    expect((w.store.get('config') as any).cacheTtl).toBe('1h')
+  })
+
   it('12. malformed stored config and a failing $ call never break a prompt', async ($, on) => {
     const w = world()
     w.store.set('config', { mode: 'warp-speed', roles: { light: 42, deep: '../../etc' }, maxHelpers: 99 })
