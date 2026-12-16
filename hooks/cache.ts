@@ -148,12 +148,12 @@ const cap = (m: string) => (familyOf(m) ?? m).replace(/^./, c => c.toUpperCase()
 
 /** One line saying what the check found, for the route explanation. */
 export function verdictLine(v: CacheVerdict): string {
-  const k = (v.prefixTokens / 1000).toFixed(0)
+  const k = v.prefixTokens < 1000 ? `${Math.round(v.prefixTokens)}` : `${(v.prefixTokens / 1000).toFixed(v.prefixTokens < 10_000 ? 1 : 0)}k`
   const cur = `${cap(v.current.model)} ${fmtUsd(v.current.totalUsd)}`
   const cand = `${cap(v.candidate.model)} ${fmtUsd(v.candidate.totalUsd)}`
   const warmth = v.current.prefix === 'cold' ? `${cap(v.current.model)}'s cache expired` : v.current.prefix === 'assumed-warm' ? `no cache record yet, ${cap(v.current.model)} assumed warm` : 'warm cache'
   const basis = v.shape.observed ? `${v.shape.steps.toFixed(1)} requests and ${Math.round(v.shape.outputPerStep)} output tokens per request, from this session` : `assumed ${v.shape.steps} requests and ${v.shape.outputPerStep} output tokens per request`
-  const est = `estimated this turn: ${cur} vs ${cand} (${k}k-token prefix; ${basis})`
+  const est = `estimated this turn: ${cur} vs ${cand} (${k}-token prefix; ${basis})`
   return v.keepCurrent
     ? `Stayed on ${cap(v.current.model)}: ${warmth}, switching to ${cap(v.candidate.model)} would not be cheaper — ${est}.`
     : `Switching to ${cap(v.candidate.model)} is cheaper${v.candidate.prefix === 'cold' ? ' even after its cold-cache write' : ''} — ${est}.`

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { DEFAULT_SHAPE, TTL_MS, cacheCheck, isWarm, newestServed, recordServed, turnShapeOf } from '../hooks/cache'
+import { DEFAULT_SHAPE, TTL_MS, cacheCheck, isWarm, newestServed, recordServed, turnShapeOf, verdictLine } from '../hooks/cache'
 import { DEFAULT_CONFIG, sanitizeConfig } from '../hooks/config'
 import { PRICES, priceFor, rateAt } from '../hooks/pricing'
 
@@ -70,6 +70,18 @@ describe('cache tracking', () => {
   test('cacheCheck returns nothing for an unpriced model', () => {
     const v = cacheCheck({ current: 'claude-haiku-4-5-20251001', candidate: 'haiku', now: 0, ttl: '5m', cache: undefined, prefixTokens: 1000, promptTokens: 10, shape: undefined })
     expect(v).toBeUndefined()
+  })
+})
+
+describe('explanation wording', () => {
+  const line = (prefixTokens: number) =>
+    verdictLine(cacheCheck({ current: 'sonnet', candidate: 'haiku', now: 1000, ttl: '5m', cache: undefined, prefixTokens, promptTokens: 10, shape: undefined })!)
+
+  test('the prefix size is never rounded down to 0k', () => {
+    expect(line(0)).toMatch(/\(0-token prefix;/)
+    expect(line(850)).toMatch(/\(850-token prefix;/)
+    expect(line(4_000)).toMatch(/\(4\.0k-token prefix;/)
+    expect(line(150_000)).toMatch(/\(150k-token prefix;/)
   })
 })
 
